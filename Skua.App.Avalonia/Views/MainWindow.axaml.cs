@@ -85,7 +85,9 @@ public partial class MainWindow : Window
     private readonly MainMenuViewModel _mainMenuVm;
     private readonly MainViewModel _mainViewModel;
     private MenuItem? _pluginsMenuItem;
-    private DispatcherTimer? _tabTitleSyncTimer;
+    private System.Threading.CancellationTokenSource? _tabSyncCts;
+    private readonly object _tabFilesLock = new();
+    private bool _tabFilesClosed;
     private bool _isFlashLoaded;
     private bool _isTitleBarPermanentlyHidden = false;
     private int _preThrottleFPS = -1;
@@ -312,72 +314,110 @@ public partial class MainWindow : Window
 #endif
         }
 
-        _tabTitleSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _tabSyncCts = new System.Threading.CancellationTokenSource();
+        System.Threading.CancellationToken tabSyncToken = _tabSyncCts.Token;
+        _ = Task.Run(() => SyncTabFilesAsync(tabSyncToken));
+    }
+
+    /// <summary>
+    /// Reports this client's account name and location to the tab host, once a second. Runs off the UI thread:
+    /// every value read here is a call to the game, and a slow one would freeze the window.
+    /// </summary>
+    private async Task SyncTabFilesAsync(System.Threading.CancellationToken token)
+    {
+        using System.Threading.PeriodicTimer timer = new(TimeSpan.FromSeconds(1));
         string lastWrittenUsername = "";
-        _tabTitleSyncTimer.Tick += (s, ev) =>
+        try
         {
-            try
+            while (await timer.WaitForNextTickAsync(token))
             {
-                var bot = Ioc.Default.GetRequiredService<IScriptInterface>();
-                if (!bot.Player.LoggedIn || string.IsNullOrWhiteSpace(bot.Player.Username))
-                    return;
-
-                string username = bot.Player.Username;
-                string dir = TabHostFiles.TabsDirectory;
-                System.IO.Directory.CreateDirectory(dir);
-
-                if (username != lastWrittenUsername)
+                try
                 {
-                    lastWrittenUsername = username;
-                    string usernameFile = TabHostFiles.UsernameOf(Environment.ProcessId);
-                    System.IO.File.WriteAllText(usernameFile, username);
+                    IScriptPlayer player = Ioc.Default.GetRequiredService<IScriptPlayer>();
+                    if (!player.LoggedIn)
+                        continue;
+
+                    string username = player.Username;
+                    if (string.IsNullOrWhiteSpace(username))
+                        continue;
+
+                    if (username != lastWrittenUsername)
+                    {
+                        lock (_tabFilesLock)
+                        {
+                            if (_tabFilesClosed)
+                                return;
+                            System.IO.Directory.CreateDirectory(TabHostFiles.TabsDirectory);
+                            System.IO.File.WriteAllText(TabHostFiles.UsernameOf(Environment.ProcessId), username);
+                        }
+                        lastWrittenUsername = username;
+                    }
+
+                    IScriptMap map = Ioc.Default.GetRequiredService<IScriptMap>();
+                    if (!map.Loaded)
+                        continue;
+
+                    string mapName = map.Name;
+                    if (string.IsNullOrWhiteSpace(mapName))
+                        continue;
+
+                    string cell = player.Cell;
+                    if (string.IsNullOrWhiteSpace(cell))
+                        continue;
+
+                    // Report the server-assigned room number rather than the internal area ID or requested private-room number.
+                    int roomNumber = map.RoomNumber;
+                    string pad = player.Pad;
+                    // Written every tick even when nothing moved: the host ignores a location older than 5 seconds.
+                    string locationJson = JsonSerializer.Serialize(new
+                    {
+                        Map = mapName,
+                        Room = roomNumber > 0 ? roomNumber.ToString() : string.Empty,
+                        Cell = cell,
+                        Pad = string.IsNullOrWhiteSpace(pad) ? "Spawn" : pad,
+                        Username = username,
+                        UpdatedUtc = DateTime.UtcNow
+                    });
+
+                    lock (_tabFilesLock)
+                    {
+                        if (_tabFilesClosed)
+                            return;
+                        string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
+                        string temporaryFile = locationFile + ".tmp";
+                        System.IO.Directory.CreateDirectory(TabHostFiles.TabsDirectory);
+                        System.IO.File.WriteAllText(temporaryFile, locationJson);
+                        System.IO.File.Move(temporaryFile, locationFile, true);
+                    }
                 }
-
-                IScriptMap map = Ioc.Default.GetRequiredService<IScriptMap>();
-                IScriptPlayer player = Ioc.Default.GetRequiredService<IScriptPlayer>();
-                IScriptOption options = Ioc.Default.GetRequiredService<IScriptOption>();
-                if (!map.Loaded || string.IsNullOrWhiteSpace(map.Name) || string.IsNullOrWhiteSpace(player.Cell))
-                    return;
-
-                // Report the server-assigned room number rather than the internal area ID or requested private-room number.
-                string room = map.RoomNumber > 0 ? map.RoomNumber.ToString() : string.Empty;
-                string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
-                string temporaryFile = locationFile + ".tmp";
-                string locationJson = JsonSerializer.Serialize(new
-                {
-                    Map = map.Name,
-                    Room = room,
-                    Cell = player.Cell,
-                    Pad = string.IsNullOrWhiteSpace(player.Pad) ? "Spawn" : player.Pad,
-                    Username = username,
-                    UpdatedUtc = DateTime.UtcNow
-                });
-                System.IO.File.WriteAllText(temporaryFile, locationJson);
-                System.IO.File.Move(temporaryFile, locationFile, true);
+                catch { }
             }
-            catch { }
-        };
-        _tabTitleSyncTimer.Start();
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         App.DisposeTrayIcon();
-        _tabTitleSyncTimer?.Stop();
-        try
+        _tabSyncCts?.Cancel();
+        // Under the lock, so a report already on its way can't put the files back after they are removed.
+        lock (_tabFilesLock)
         {
-            string dir = TabHostFiles.TabsDirectory;
-            string file = TabHostFiles.UsernameOf(Environment.ProcessId);
-            string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
-            string temporaryFile = locationFile + ".tmp";
-            if (System.IO.File.Exists(file))
-                System.IO.File.Delete(file);
-            if (System.IO.File.Exists(locationFile))
-                System.IO.File.Delete(locationFile);
-            if (System.IO.File.Exists(temporaryFile))
-                System.IO.File.Delete(temporaryFile);
+            _tabFilesClosed = true;
+            try
+            {
+                string file = TabHostFiles.UsernameOf(Environment.ProcessId);
+                string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
+                string temporaryFile = locationFile + ".tmp";
+                if (System.IO.File.Exists(file))
+                    System.IO.File.Delete(file);
+                if (System.IO.File.Exists(locationFile))
+                    System.IO.File.Delete(locationFile);
+                if (System.IO.File.Exists(temporaryFile))
+                    System.IO.File.Delete(temporaryFile);
+            }
+            catch { }
         }
-        catch { }
 
         _flash.FlashCall -= OnFlashCall;
         _startup.Dispose();
