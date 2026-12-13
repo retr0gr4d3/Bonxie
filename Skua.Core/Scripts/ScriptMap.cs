@@ -78,7 +78,8 @@ public partial class ScriptMap : IScriptMap
         }
     }
 
-    [ObjectBinding("world.strMapName", RequireNotNull = "world", Default = "string.Empty")]
+    // No RequireNotNull: it is a second call on every read, and with no world the game answers null for the path anyway.
+    [ObjectBinding("world.strMapName", Default = "string.Empty")]
     private string _name = string.Empty;
 
     [ObjectBinding("world.mapLoadInProgress", Default = "false")]

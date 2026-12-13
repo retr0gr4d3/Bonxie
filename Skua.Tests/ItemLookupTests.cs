@@ -3,7 +3,6 @@ using Newtonsoft.Json.Linq;
 using Skua.Core.Interfaces;
 using Skua.Core.Models.Items;
 using Skua.Core.Scripts;
-using System.Xml.Linq;
 using Xunit;
 
 namespace Skua.Tests;
@@ -18,63 +17,6 @@ public class ItemLookupTests
     private const string BankPath = "world.bankinfo.items";
     private const string HousePath = "world.myAvatar.houseitems";
     private const string TempPath = "world.myAvatar.tempitems";
-
-    /// <summary>Stands in for the game: item arrays by path, answering the calls as skua.swf does.</summary>
-    private sealed class FakeGame : IFlashUtil
-    {
-        public Dictionary<string, JArray> Arrays { get; } = new();
-        public List<string> Calls { get; } = new();
-
-        /// <summary>Runs once, after the next answer to selectArrayObjects: the game changing between two calls.</summary>
-        public Action? AfterSelect { get; set; }
-
-        /// <summary>Returned for selectArrayObjects in place of the real answer.</summary>
-        public string? SelectAnswer { get; set; }
-
-        public event FlashCallHandler? FlashCall { add { } remove { } }
-
-        public string? Call(string function, params object[] args)
-        {
-            Calls.Add(function);
-            Arrays.TryGetValue((string)args[0], out JArray? array);
-            switch (function)
-            {
-                case "getGameObject":
-                    return array is null ? "null" : array.ToString(Formatting.None);
-
-                case "selectArrayObjects":
-                    if (array is null)
-                        return string.Empty;
-                    string field = (string)args[1];
-                    string keys = SelectAnswer ?? new JArray(array.Select(item => item is JObject o ? o[field] ?? JValue.CreateNull() : JValue.CreateNull())).ToString(Formatting.None);
-                    Action? change = AfterSelect;
-                    AfterSelect = null;
-                    change?.Invoke();
-                    return keys;
-
-                case "getArrayObject":
-                    int index = (int)args[1];
-                    return array is not null && index < array.Count ? array[index].ToString(Formatting.None) : "null";
-
-                default:
-                    throw new NotSupportedException(function);
-            }
-        }
-
-        public int Count(string function) => Calls.Count(call => call == function);
-
-        public T? Call<T>(string function, params object[] args) => throw new NotSupportedException(function);
-
-        public object? Call(string function, Type type, params object[] args) => throw new NotSupportedException(function);
-
-        public object FromFlashXml(XElement el) => throw new NotSupportedException();
-
-        public IFlashObject<T> CreateFlashObject<T>(string path) => throw new NotSupportedException();
-
-        public void InitializeFlash() { }
-
-        public void Dispose() { }
-    }
 
     /// <summary>The lookups as they were: the interface defaults over the whole array.</summary>
     private sealed class WholeArray<T>(IFlashUtil game, string path) : ICheckInventory<T> where T : ItemBase
@@ -168,42 +110,42 @@ public class ItemLookupTests
     [Fact]
     public void Inventory_lookups_answer_as_the_whole_inventory_did()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() } };
         AnswersAsTheWholeArrayDid(Inventory(game), new WholeArray<InventoryItem>(game, InventoryPath));
     }
 
     [Fact]
     public void Bank_lookups_answer_as_the_whole_bank_did()
     {
-        FakeGame game = new() { Arrays = { [BankPath] = Items() } };
+        FakeGame game = new() { Objects = { [BankPath] = Items() } };
         AnswersAsTheWholeArrayDid(Bank(game), new WholeArray<InventoryItem>(game, BankPath));
     }
 
     [Fact]
     public void House_lookups_answer_as_the_whole_house_inventory_did()
     {
-        FakeGame game = new() { Arrays = { [HousePath] = Items() } };
+        FakeGame game = new() { Objects = { [HousePath] = Items() } };
         AnswersAsTheWholeArrayDid(House(game), new WholeArray<InventoryItem>(game, HousePath));
     }
 
     [Fact]
     public void Temporary_lookups_answer_as_every_temporary_item_did()
     {
-        FakeGame game = new() { Arrays = { [TempPath] = Items() } };
+        FakeGame game = new() { Objects = { [TempPath] = Items() } };
         AnswersAsTheWholeArrayDid(Temp(game), new WholeArray<ItemBase>(game, TempPath));
     }
 
     [Fact]
     public void Lookups_on_an_empty_array_answer_as_the_whole_array_did()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = new JArray() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = new JArray() } };
         AnswersAsTheWholeArrayDid(Inventory(game), new WholeArray<InventoryItem>(game, InventoryPath));
     }
 
     [Fact]
     public void The_whole_array_is_never_fetched_while_the_game_answers()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items(), [BankPath] = Items(), [HousePath] = Items(), [TempPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items(), [BankPath] = Items(), [HousePath] = Items(), [TempPath] = Items() } };
         IScriptInventory inventory = Inventory(game);
         IScriptBank bank = Bank(game);
         IScriptHouseInv house = House(game);
@@ -232,7 +174,7 @@ public class ItemLookupTests
     [Fact]
     public void An_item_that_is_not_held_costs_one_call()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() } };
         IScriptInventory inventory = Inventory(game);
 
         Assert.False(inventory.Contains("Missing"));
@@ -244,7 +186,7 @@ public class ItemLookupTests
     [Fact]
     public void An_item_that_is_held_costs_two_calls()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() } };
         IScriptInventory inventory = Inventory(game);
 
         Assert.Equal(5, inventory.GetQuantity("Gem"));
@@ -255,7 +197,7 @@ public class ItemLookupTests
     [Fact]
     public void Asking_for_none_of_an_item_costs_no_call()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() } };
         IScriptInventory inventory = Inventory(game);
 
         Assert.True(inventory.Contains("Missing", 0));
@@ -267,7 +209,7 @@ public class ItemLookupTests
     [Fact]
     public void Two_items_of_one_name_are_both_weighed_but_only_the_first_is_returned()
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() } };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() } };
         IScriptInventory inventory = Inventory(game);
 
         // The first Twin holds 2 and the second 9.
@@ -283,7 +225,7 @@ public class ItemLookupTests
     public void An_item_that_moved_between_the_two_calls_is_still_found()
     {
         JArray items = Items();
-        FakeGame game = new() { Arrays = { [InventoryPath] = items } };
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
         IScriptInventory inventory = Inventory(game);
 
         // Gem is sold while the lookup is under way, so every later item is one place earlier than the game just said.
@@ -297,7 +239,7 @@ public class ItemLookupTests
     public void An_item_that_went_between_the_two_calls_is_not_found()
     {
         JArray items = Items();
-        FakeGame game = new() { Arrays = { [InventoryPath] = items } };
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
         IScriptInventory inventory = Inventory(game);
 
         // The last item goes, so the place the game just gave is past the end.
@@ -314,7 +256,7 @@ public class ItemLookupTests
     public void An_item_added_between_the_two_calls_does_not_stand_in_for_the_one_asked_for()
     {
         JArray items = Items();
-        FakeGame game = new() { Arrays = { [InventoryPath] = items } };
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
         IScriptInventory inventory = Inventory(game);
 
         game.AfterSelect = () => items.Insert(0, Item(50, "Newcomer", 1));
@@ -363,7 +305,7 @@ public class ItemLookupTests
     [InlineData("[1,")]
     public void An_answer_that_is_not_a_list_falls_back_to_the_whole_array(string answer)
     {
-        FakeGame game = new() { Arrays = { [InventoryPath] = Items() }, SelectAnswer = answer };
+        FakeGame game = new() { Objects = { [InventoryPath] = Items() }, SelectAnswer = answer };
         IScriptInventory inventory = Inventory(game);
 
         Assert.Equal(5, inventory.GetQuantity("Gem"));
@@ -377,7 +319,7 @@ public class ItemLookupTests
         JArray items = Items();
         items.Insert(0, JValue.CreateNull());
         items.Insert(3, new JObject { ["unrelated"] = true });
-        FakeGame game = new() { Arrays = { [InventoryPath] = items } };
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
         IScriptInventory inventory = Inventory(game);
 
         Assert.Equal(1, inventory.GetItem("Gem")!.ID);
