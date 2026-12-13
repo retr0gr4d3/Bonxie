@@ -9,7 +9,8 @@ namespace Skua.Core.Scripts;
 /// </summary>
 /// <remarks>
 /// Fetching a whole inventory or bank makes the game serialize every field of every item, which freezes it for most
-/// of a second. A lookup asks for one field of each item to find where the item is, then for the item at that place.
+/// of a second. A lookup asks for one field of each item to find where the item is, then for the item at each place
+/// that field matched.
 /// <para>
 /// These replace the <see cref="ICheckInventory{T}"/> defaults and must answer as they do. That includes names
 /// matching whatever their case: string == ignores case in this assembly and in the interfaces (Caseless.Fody).
@@ -40,24 +41,35 @@ internal sealed class ItemLookup<T> where T : ItemBase
 
     public T? Get(string name)
     {
-        return Find<string?>(NameField, key => key?.Trim() == name, item => item.Name == name, firstOnly: true).FirstOrDefault();
+        return FindByName(name).FirstOrDefault();
     }
 
     public T? Get(int id)
     {
-        return Find<int?>(IdField, key => key == id, item => item.ID == id, firstOnly: true).FirstOrDefault();
+        return FindById(id).FirstOrDefault();
     }
 
     public bool Contains(string name, int quantity)
     {
-        return quantity == 0
-            || Find<string?>(NameField, key => key?.Trim() == name, item => item.Name == name, firstOnly: false).Exists(item => IsEnough(item, quantity));
+        return quantity == 0 || FindByName(name).Exists(item => IsEnough(item, quantity));
     }
 
     public bool Contains(int id, int quantity)
     {
-        return quantity == 0
-            || Find<int?>(IdField, key => key == id, item => item.ID == id, firstOnly: false).Exists(item => IsEnough(item, quantity));
+        return quantity == 0 || FindById(id).Exists(item => IsEnough(item, quantity));
+    }
+
+    // The game's name is trimmed here because an item's Name is trimmed when the item is read (TrimConverter), so
+    // both ways compare the same text. The name asked for is compared as given, as it always was: a padded one
+    // finds nothing either way.
+    private List<T> FindByName(string name)
+    {
+        return Find<string?>(NameField, key => key?.Trim() == name, item => item.Name == name);
+    }
+
+    private List<T> FindById(int id)
+    {
+        return Find<int?>(IdField, key => key == id, item => item.ID == id);
     }
 
     // A class is a single item whose quantity holds its class points.
@@ -66,15 +78,15 @@ internal sealed class ItemLookup<T> where T : ItemBase
         return item.Quantity >= quantity || item.Category == ItemCategory.Class;
     }
 
-    private List<T> Find<TKey>(string field, Func<TKey, bool> isKey, Func<T, bool> isItem, bool firstOnly)
+    private List<T> Find<TKey>(string field, Func<TKey, bool> isKey, Func<T, bool> isItem)
     {
-        return FindByField(field, isKey, isItem, firstOnly) ?? FindInAll(isItem, firstOnly);
+        return FindByField(field, isKey, isItem) ?? FindInAll(isItem);
     }
 
     /// <summary>
     /// The matching items in the order the game holds them, or <see langword="null"/> when the short way cannot answer.
     /// </summary>
-    private List<T>? FindByField<TKey>(string field, Func<TKey, bool> isKey, Func<T, bool> isItem, bool firstOnly)
+    private List<T>? FindByField<TKey>(string field, Func<TKey, bool> isKey, Func<T, bool> isItem)
     {
         if (!_ready())
             return null;
@@ -96,14 +108,15 @@ internal sealed class ItemLookup<T> where T : ItemBase
                 if (!isKey(keys[i]))
                     continue;
 
-                // The array can change between the two calls. If this is no longer the item, only the whole array can say.
+                // The array can change between the calls. If this is no longer the item, only the whole array can say.
+                // Every place that matched is asked for, even by a caller that wants the first item only: when two
+                // items match and one added or removed ahead of them has moved them along, the first place may now
+                // hold the second item, and it is the last place, holding neither, that shows the move.
                 T? item = _flash.Value.GetArrayObject<T>(_path, i);
                 if (item is null || !isItem(item))
                     return null;
 
                 found.Add(item);
-                if (firstOnly)
-                    break;
             }
             return found;
         }
@@ -114,17 +127,13 @@ internal sealed class ItemLookup<T> where T : ItemBase
         }
     }
 
-    private List<T> FindInAll(Func<T, bool> isItem, bool firstOnly)
+    private List<T> FindInAll(Func<T, bool> isItem)
     {
         List<T> found = new();
         foreach (T item in _all() ?? new())
         {
-            if (item is null || !isItem(item))
-                continue;
-
-            found.Add(item);
-            if (firstOnly)
-                break;
+            if (item is not null && isItem(item))
+                found.Add(item);
         }
         return found;
     }

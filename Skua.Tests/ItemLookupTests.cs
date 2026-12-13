@@ -216,9 +216,39 @@ public class ItemLookupTests
         Assert.True(inventory.Contains("Twin", 9));
         Assert.Equal(new[] { "selectArrayObjects", "getArrayObject", "getArrayObject" }, game.Calls);
 
+        // Both places are asked for though only the first item is wanted: see the next test.
         game.Calls.Clear();
         Assert.Equal(4, inventory.GetItem("Twin")!.ID);
-        Assert.Equal(new[] { "selectArrayObjects", "getArrayObject" }, game.Calls);
+        Assert.Equal(new[] { "selectArrayObjects", "getArrayObject", "getArrayObject" }, game.Calls);
+    }
+
+    [Fact]
+    public void The_second_of_two_items_does_not_stand_in_for_the_first_when_both_move()
+    {
+        JArray items = Items();
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
+        IScriptInventory inventory = Inventory(game);
+
+        // Gem is sold while the lookup is under way. The first Twin's place now holds the second Twin, which has the
+        // name asked for; the second Twin's place holds neither, and that is what gives the move away.
+        game.AfterSelect = () => items.RemoveAt(0);
+        Assert.Equal(4, inventory.GetItem("Twin")!.ID);
+        Assert.Equal(new[] { "selectArrayObjects", "getArrayObject", "getArrayObject", "getGameObject" }, game.Calls);
+
+        // An item arrives ahead of them instead: the first Twin's place holds the item before it.
+        game.Calls.Clear();
+        game.AfterSelect = () => items.Insert(0, Item(50, "Newcomer", 1));
+        Assert.Equal(4, inventory.GetItem("Twin")!.ID);
+        Assert.Equal(new[] { "selectArrayObjects", "getArrayObject", "getGameObject" }, game.Calls);
+
+        // The same for two items of one ID.
+        JArray stacks = new() { Item(1, "Gem", 5), Item(20, "First Stack", 1), Item(20, "Second Stack", 7) };
+        game.Objects[InventoryPath] = stacks;
+        game.Calls.Clear();
+        game.AfterSelect = () => stacks.RemoveAt(0);
+        Assert.Equal("First Stack", inventory.GetItem(20)!.Name);
+        Assert.True(inventory.Contains(20, 7));
+        Assert.Equal(1, game.Count("getGameObject"));
     }
 
     [Fact]
