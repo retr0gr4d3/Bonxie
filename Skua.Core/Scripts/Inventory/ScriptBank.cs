@@ -27,6 +27,8 @@ public partial class ScriptBank : IScriptBank
         _lazyOptions = options;
         _lazyManager = manager;
         _lazyPlayer = player;
+        // Until the bank is loaded the game has no array to look in.
+        _lookup = new(flash, ItemsPath, () => Items, () => Loaded);
 
         StrongReferenceMessenger.Default.Register<ScriptBank, BankLoadedMessage>(this, (r, m) => r.Loaded = true);
         StrongReferenceMessenger.Default.Register<ScriptBank, BankLoadedMessage, int>(this, (int)MessageChannels.GameEvents, (r, m) => r.Loaded = true);
@@ -54,7 +56,10 @@ public partial class ScriptBank : IScriptBank
 
     public bool Loaded { get; set; } = false;
 
-    [ObjectBinding("world.bankinfo.items", Default = "new()")]
+    private const string ItemsPath = "world.bankinfo.items";
+    private readonly ItemLookup<InventoryItem> _lookup;
+
+    [ObjectBinding(ItemsPath, Default = "new()")]
     private List<InventoryItem> _items = new();
 
     [ObjectBinding("world.myAvatar.objData.iBankSlots")]
@@ -62,6 +67,15 @@ public partial class ScriptBank : IScriptBank
 
     [ObjectBinding("world.myAvatar.iBankCount")]
     private int _usedSlots;
+
+    // The item lookups ask the game for the one item, not for the whole bank: see ItemLookup.
+    public bool Contains(string name, int quantity = 1) => _lookup.Contains(name, quantity);
+
+    public bool Contains(int id, int quantity = 1) => _lookup.Contains(id, quantity);
+
+    public InventoryItem? GetItem(string name) => _lookup.Get(name);
+
+    public InventoryItem? GetItem(int id) => _lookup.Get(id);
 
     public void Open()
     {

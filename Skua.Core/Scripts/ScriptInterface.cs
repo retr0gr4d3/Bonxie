@@ -19,6 +19,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
     private GameStateChannel? _stateChannel;
     private GameApiThreadSafeWrapper? _apiWrapper;
     private const int _timerDelay = 20;
+    private const int _inGameCheckDelay = 100;
     private readonly TimeLimiter _limit = new();
     private readonly ILogService _logger;
     private readonly IDialogService _dialogService;
@@ -287,6 +288,8 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
         int lastConnChange = 0;
         string lastConnDetail = "";
         bool wasPlaying = false;
+        bool inGame = false;
+        int lastGameCheck = 0;
 
         Stopwatch sw = new();
 
@@ -296,60 +299,14 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
             {
                 sw.Restart();
 
-                bool currentInGame = Flash.IsWorldLoaded && Player.LoggedIn;
-                bool currentPlaying = currentInGame && Player.Alive;
-
-                // Track connected gameplay regardless of whether a script is running.
-                _limit.LimitedRun("gameplayStats", 1000, () =>
+                // Asking whether the player is in the game is three calls to it, each run on its main thread. In the
+                // game that is asked ten times a second, not every tick; out of it every tick still asks, so a
+                // login is seen as soon as it was.
+                if (!inGame || Environment.TickCount - lastGameCheck >= _inGameCheckDelay)
                 {
-                    if (!currentInGame)
-                    {
-                        Stats.UpdateGameplaySnapshot(0, 0, 0, 0, 0, 0, 0, 0, false);
-                        return;
-                    }
-
-                    InventoryItem? equippedClass = Inventory.Items?.Find(item => item is { Equipped: true, Category: ItemCategory.Class });
-                    // iCurCP is progress within the current class rank; iCPToRank is that rank's point requirement.
-                    int currentClassPoints = Flash.GetGameObject<int>("world.myAvatar.objData.iCurCP", 0);
-                    int classPointsToRank = Flash.GetGameObject<int>("world.myAvatar.objData.iCPToRank", 0);
-                    Stats.UpdateGameplaySnapshot(Player.XP, Player.RequiredXP, Player.Level, Player.Gold,
-                        equippedClass?.ID ?? 0, currentClassPoints, classPointsToRank, Player.CurrentClassRank, true);
-                });
-
-                if (currentInGame)
-                {
-                    wasPlaying = true;
-                    Servers.LastIP = Player.ServerIP ?? Servers.LastIP;
-                    if (Servers.IsIntentionalLogout)
-                        Servers.IsIntentionalLogout = false;
-
-                    if (!catching)
-                    {
-                        Flash.Call("catchPackets");
-                        catching = true;
-                    }
-
-                    if (currentPlaying)
-                    {
-                        if (Options.RestPackets && !Player.InCombat)
-                            _limit.LimitedRun("rest", 1200, () => Send.Packet("%xt%zm%restRequest%1%%"));
-
-                        _limit.LimitedRun("opts", 250, CheckOptions);
-                    }
-                }
-                else
-                {
-                    catching = false;
-                    if ((wasPlaying || Manager.ScriptRunning) && !_waitForLogin && !Servers.IsIntentionalLogout && Options.AutoRelogin && WatchdogEnabled)
-                    {
-                        wasPlaying = false;
-                        Log("Unexpected disconnection detected by watchdog. Triggering auto re-login.");
-                        BeginLogout();
-                    }
-                    else
-                    {
-                        wasPlaying = false;
-                    }
+                    lastGameCheck = Environment.TickCount;
+                    inGame = Flash.IsWorldLoaded && Player.LoggedIn;
+                    CheckGame(inGame, ref catching, ref wasPlaying);
                 }
 
                 _limit.LimitedRun("kicked", 1000, () =>
@@ -374,6 +331,100 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                 Trace.WriteLine($"Error in timer thread: {e.Message}");
             }
         }
+    }
+
+    /// <summary>
+    /// What the timer does about the player being in or out of the game. Only ever called with an answer the game gave
+    /// this tick: acting on an older one would, for one, clear the intentional-logout flag just after the logout it
+    /// was set for, and the watchdog would log straight back in.
+    /// </summary>
+    private void CheckGame(bool inGame, ref bool catching, ref bool wasPlaying)
+    {
+        // One read for alive and in combat: 0 is dead (or no avatar yet), 2 is in combat.
+        int state = inGame ? Player.State : 0;
+
+        // Track connected gameplay regardless of whether a script is running.
+        _limit.LimitedRun("gameplayStats", 1000, () =>
+        {
+            if (!inGame)
+            {
+                Stats.UpdateGameplaySnapshot(0, 0, 0, 0, 0, 0, 0, 0, false);
+                return;
+            }
+
+            int equippedClassId = EquippedClassId();
+            // iCurCP is progress within the current class rank; iCPToRank is that rank's point requirement.
+            int currentClassPoints = Flash.GetGameObject<int>("world.myAvatar.objData.iCurCP", 0);
+            int classPointsToRank = Flash.GetGameObject<int>("world.myAvatar.objData.iCPToRank", 0);
+            Stats.UpdateGameplaySnapshot(Player.XP, Player.RequiredXP, Player.Level, Player.Gold,
+                equippedClassId, currentClassPoints, classPointsToRank, Player.CurrentClassRank, true);
+        });
+
+        if (inGame)
+        {
+            wasPlaying = true;
+            // The server only changes across a login, and the first check after one is always due.
+            _limit.LimitedRun("serverIP", 1000, () => Servers.LastIP = Player.ServerIP ?? Servers.LastIP);
+            if (Servers.IsIntentionalLogout)
+                Servers.IsIntentionalLogout = false;
+
+            if (!catching)
+            {
+                Flash.Call("catchPackets");
+                catching = true;
+            }
+
+            if (state > 0)
+            {
+                if (Options.RestPackets && state != 2)
+                    _limit.LimitedRun("rest", 1200, () => Send.Packet("%xt%zm%restRequest%1%%"));
+
+                _limit.LimitedRun("opts", 250, CheckOptions);
+            }
+        }
+        else
+        {
+            catching = false;
+            if ((wasPlaying || Manager.ScriptRunning) && !_waitForLogin && !Servers.IsIntentionalLogout && Options.AutoRelogin && WatchdogEnabled)
+            {
+                wasPlaying = false;
+                Log("Unexpected disconnection detected by watchdog. Triggering auto re-login.");
+                BeginLogout();
+            }
+            else
+            {
+                wasPlaying = false;
+            }
+        }
+    }
+
+    // Asks for the equipped items only: the whole inventory takes most of a second to fetch, freezing the game
+    // meanwhile. Not Player.CurrentClass: that is null while the player is dead, which would reset the class metrics.
+    private int EquippedClassId()
+    {
+        try
+        {
+            string? equipped = Flash.Call("equippedItems");
+            if (string.IsNullOrEmpty(equipped))
+                return 0;
+
+            return JsonConvert.DeserializeObject<List<InventoryItem>>(equipped)?.Find(item => item is { Category: ItemCategory.Class })?.ID ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    // The logged-in name as the packet handler needs it. Player.Username is a call to the game, and combat and
+    // player-update packets arrive many times a second, so it is read once per login (see "loginResponse").
+    private string? _packetUsername;
+
+    private string PacketUsername()
+    {
+        if (string.IsNullOrEmpty(_packetUsername))
+            _packetUsername = Player.Username;
+        return _packetUsername ?? string.Empty;
     }
 
     // The relogin watchdog (Application Options); read only when a disconnect would trigger it. Not the
@@ -580,7 +631,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                             break;
 
                         case "ct":
-                            dynamic p = data.p?[Player.Username.ToLower()]!;
+                            dynamic p = data.p?[PacketUsername().ToLower()]!;
                             if (p is not null && p.intHP == 0)
                             {
                                 // Combat-state packets can repeat while the player remains dead.
@@ -721,12 +772,13 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                             break;
 
                         case "uotls":
-                            if (Player.Username == (string)data[2] && data[3] == "afk:true")
+                            if (PacketUsername() == (string)data[2] && data[3] == "afk:true")
                                 Messenger.Send<PlayerAFKMessage, int>((int)MessageChannels.GameEvents);
                             break;
 
                         case "loginResponse":
                             _playerDead = false;
+                            _packetUsername = null;
                             if (Flash.IsWorldLoaded)
                                 Stats.GetSpace();
                             Options.CustomName = string.Empty;
