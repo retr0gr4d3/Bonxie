@@ -33,7 +33,11 @@ public class DialogService : Skua.Shared.Avalonia.Services.DialogServiceBase
     // In the tab host, keep the tabs' game windows below the dialog so it is never hidden behind the game.
     protected override void OnDialogOpened(Window dialog)
     {
-        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime { MainWindow: Views.TabbedHostWindow host })
+        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+            return;
+
+        // The host can have several tab windows; each keeps its own tabs below its own dialogs.
+        foreach (Views.TabbedHostWindow host in desktop.Windows.OfType<Views.TabbedHostWindow>().ToList())
             host.KeepGameWindowsBelowHostWindows();
     }
 

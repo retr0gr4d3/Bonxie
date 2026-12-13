@@ -79,6 +79,13 @@ public partial class App : Application
     public static string HostPipeName { get; private set; } = "BonxieTabHostPipe";
     public static string HostMutexName { get; private set; } = "BonxieTabHostMutex";
 
+    /// <summary>
+    /// The mutex's system name. Off Windows a plain name is only shared within one login session (each terminal or
+    /// launcher can be its own), so a second Bonxie wouldn't find the host; Global\ shares it between all the user's
+    /// sessions (the mutex lives in the user's home directory).
+    /// </summary>
+    private static string HostMutexSystemName => OperatingSystem.IsWindows() ? HostMutexName : @"Global\" + HostMutexName;
+
     public override void OnFrameworkInitializationCompleted()
     {
         Skua.Shared.Avalonia.Controls.Shell.ShellIconTheme.Track(this, "avares://Skua.Shared.Avalonia/Assets/SkuaClientIcon.ico");
@@ -159,6 +166,7 @@ public partial class App : Application
             }
             else HostInstanceId = null;
         }
+        Skua.Core.AppStartup.TabChannel.HostPipeName = HostPipeName;
         if (hasEmbedFlag)
             Environment.SetEnvironmentVariable("BONXIE_EMBED", "1");
 
@@ -219,48 +227,71 @@ public partial class App : Application
                 mainChild.Closing += (_, e) => LogEmbeddedLifecycle("MainWindow.Closing", Environment.StackTrace);
                 mainChild.Closed += (_, _) => LogEmbeddedLifecycle("MainWindow.Closed");
 
-                mainChild.Opened += (s, ev) => 
+                if (OperatingSystem.IsWindows())
                 {
-                    IntPtr childHwnd = mainChild.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                    if (childHwnd != IntPtr.Zero)
+                    mainChild.Opened += (s, ev) =>
                     {
-                        int exStyle = GetWindowLong_Native(childHwnd, -20);
-                        SetWindowLong_Native(childHwnd, -20, exStyle | 0x00000080); // WS_EX_TOOLWINDOW
-                        SetWindowPos_Native(childHwnd, IntPtr.Zero, -32000, -32000, 800, 600, 0x0040 | 0x0010 | 0x0004); // SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER
-
-                        if (embedHwnd != 0)
+                        IntPtr childHwnd = mainChild.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                        if (childHwnd != IntPtr.Zero)
                         {
-                            PostMessage_Native(new IntPtr(embedHwnd), Services.TabHostMessages.WM_SKUA_CHILD_READY, childHwnd, new IntPtr(Environment.ProcessId));
+                            int exStyle = GetWindowLong_Native(childHwnd, -20);
+                            SetWindowLong_Native(childHwnd, -20, exStyle | 0x00000080); // WS_EX_TOOLWINDOW
+                            SetWindowPos_Native(childHwnd, IntPtr.Zero, -32000, -32000, 800, 600, 0x0040 | 0x0010 | 0x0004); // SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER
+
+                            if (embedHwnd != 0)
+                            {
+                                PostMessage_Native(new IntPtr(embedHwnd), Services.TabHostMessages.WM_SKUA_CHILD_READY, childHwnd, new IntPtr(Environment.ProcessId));
+                            }
                         }
-                    }
-                };
+                    };
+                }
+                else
+                {
+                    // X11: the window goes into the host's hidden parking window before it is ever mapped, so the
+                    // window manager never treats it as a window of its own; the host then shows it in its tab.
+                    mainChild.Position = new global::Avalonia.PixelPoint(0, 0);
+                    IntPtr childXid = mainChild.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                    if (childXid != IntPtr.Zero && embedHwnd != 0)
+                        Controls.X11Embed.Reparent(childXid, new IntPtr(embedHwnd));
+                    mainChild.AttachToTabHost(childXid);
+                    mainChild.Opened += (s, ev) =>
+                        Skua.Core.AppStartup.TabChannel.PostToHost(Skua.Core.AppStartup.TabChannel.WM_SKUA_CHILD_READY, childXid, Environment.ProcessId);
+                }
 
                 if (hostPid != 0)
                 {
+                    // The host is gone. Windows ends this client's game player through the host's job object; elsewhere
+                    // nothing would, so the player goes first.
+                    static void ExitWithHost()
+                    {
+                        if (!OperatingSystem.IsWindows())
+                        {
+                            try { Task.Run(() => Ioc.Default.GetService<IFlashUtil>()?.Dispose()).Wait(2000); } catch { }
+                        }
+                        try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { }
+                    }
+
                     Task.Run(async () =>
                     {
                         try
                         {
                             var parentProcess = System.Diagnostics.Process.GetProcessById(hostPid);
                             parentProcess.EnableRaisingEvents = true;
-                            parentProcess.Exited += (_, _) =>
-                            {
-                                try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { }
-                            };
+                            parentProcess.Exited += (_, _) => ExitWithHost();
                             while (!parentProcess.HasExited)
                             {
                                 await Task.Delay(1000);
                             }
                         }
                         catch { }
-                        try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { }
+                        ExitWithHost();
                     });
                 }
             }
-            else if (!OperatingSystem.IsWindows())
+            else if (!OperatingSystem.IsWindows() && !(OperatingSystem.IsLinux() && Controls.X11Embed.IsAvailable))
             {
-                // The tabbed host embeds each account's window with Win32 calls. Elsewhere every launch is its own
-                // client window, one account each (like the original Skua).
+                // The tabbed host embeds each account's window with Win32 calls on Windows and X11 reparenting on
+                // Linux. Elsewhere (no X11) every launch is its own client window, one account each.
                 desktop.MainWindow = new Views.MainWindow { WindowStartupLocation = global::Avalonia.Controls.WindowStartupLocation.CenterScreen };
             }
             else
@@ -275,7 +306,7 @@ public partial class App : Application
                 string[] clientArgs = filteredArgs.ToArray();
                 string payload = System.Text.Json.JsonSerializer.Serialize(clientArgs);
                 bool createdNew;
-                AppMutex = new System.Threading.Mutex(true, HostMutexName, out createdNew);
+                AppMutex = new System.Threading.Mutex(true, HostMutexSystemName, out createdNew);
 
                 if (!createdNew)
                 {
@@ -309,7 +340,7 @@ public partial class App : Application
                     try
                     {
                         AppMutex?.Dispose();
-                        AppMutex = new System.Threading.Mutex(true, HostMutexName);
+                        AppMutex = new System.Threading.Mutex(true, HostMutexSystemName);
                     }
                     catch { }
                 }
@@ -629,7 +660,7 @@ public partial class App : Application
     /// </summary>
     private void OnTitleBarArtworkPathChanged(string? path)
     {
-        if (_parentHostProcessId <= 0 || !OperatingSystem.IsWindows())
+        if (_parentHostProcessId <= 0)
             return;
 
         string encodedPath = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(path ?? string.Empty));
@@ -661,7 +692,7 @@ public partial class App : Application
     /// </summary>
     private void QueueHostThemeSync(AvaloniaThemeService themeService)
     {
-        if (_parentHostProcessId <= 0 || !OperatingSystem.IsWindows())
+        if (_parentHostProcessId <= 0)
             return;
 
         _pendingHostThemeSync = themeService;

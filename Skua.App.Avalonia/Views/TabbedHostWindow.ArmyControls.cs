@@ -40,17 +40,20 @@ public partial class TabbedHostWindow
 {
     private void OnArmySchedulerStart(ScriptSchedulerViewModel.ArmySchedulerMessage m)
     {
+        // Every host window gets this message; the first one starts all of them.
+        if (m.Handled)
+            return;
         m.Handled = true;
         try
         {
             var dialogService = Ioc.Default.GetRequiredService<IDialogService>();
 
             int notLoggedInCount = 0;
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
                 {
-                    IntPtr res = SendMessage(info.ChildHwnd, (uint)WM_SKUA_CHECK_LOGIN, IntPtr.Zero, IntPtr.Zero);
+                    IntPtr res = SendToChild(info, WM_SKUA_CHECK_LOGIN);
                     if (res.ToInt32() == 0)
                         notLoggedInCount++;
                 }
@@ -66,9 +69,9 @@ public partial class TabbedHostWindow
             var data = m.Queue.Select(x => new ScriptSchedulerViewModel.SavedScriptItem { Path = x.Path, Id = x.Id, Name = x.Name }).ToList();
             System.IO.File.WriteAllText(tempFile, System.Text.Json.JsonSerializer.Serialize(data));
 
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, WM_SKUA_ARMY_SCHEDULER, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_ARMY_SCHEDULER, IntPtr.Zero, IntPtr.Zero);
 
             dialogService.ShowMessageBox("Army Scheduler payload has been broadcasted. All active accounts will now seamlessly rebuild their queues and begin executing the playlist.", "Army Scheduler Started");
         }
@@ -77,12 +80,14 @@ public partial class TabbedHostWindow
 
     private void OnArmySchedulerStop(ScriptSchedulerViewModel.ArmySchedulerStopMessage m)
     {
+        if (m.Handled)
+            return;
         m.Handled = true;
         try
         {
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, WM_SKUA_ARMY_SCHEDULER_STOP, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_ARMY_SCHEDULER_STOP, IntPtr.Zero, IntPtr.Zero);
 
             var dialogService = Ioc.Default.GetRequiredService<IDialogService>();
             dialogService.ShowMessageBox("Stop signal has been successfully broadcasted. All accounts are now halting their schedulers.", "Army Scheduler Stopped");
@@ -130,11 +135,12 @@ public partial class TabbedHostWindow
             BroadcastOption(optionId, val);
     }
 
+    // This window's tabs only: every host window hears the option change and tells its own.
     private void BroadcastOption(int optionId, bool val)
     {
         foreach (var info in _tabs.Values)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_SET_OPTION, new IntPtr(optionId), new IntPtr(val ? 1 : 0));
+                PostToChild(info, WM_SKUA_SET_OPTION, new IntPtr(optionId), new IntPtr(val ? 1 : 0));
     }
 
     private async void MenuItem_StartAllScripts_Click(object? sender, RoutedEventArgs e)
@@ -142,9 +148,9 @@ public partial class TabbedHostWindow
         if (MenuStartScripts != null) MenuStartScripts.IsEnabled = false;
         if (MenuStopScripts != null) MenuStopScripts.IsEnabled = false;
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_SET_OPTION, new IntPtr(99), new IntPtr(1));
+                PostToChild(info, WM_SKUA_SET_OPTION, new IntPtr(99), new IntPtr(1));
 
         await Task.Delay(2000);
 
@@ -157,9 +163,9 @@ public partial class TabbedHostWindow
         if (MenuStartScripts != null) MenuStartScripts.IsEnabled = false;
         if (MenuStopScripts != null) MenuStopScripts.IsEnabled = false;
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_SET_OPTION, new IntPtr(99), new IntPtr(0));
+                PostToChild(info, WM_SKUA_SET_OPTION, new IntPtr(99), new IntPtr(0));
 
         await Task.Delay(4000);
 
@@ -172,9 +178,9 @@ public partial class TabbedHostWindow
         if (MenuStartAutoAttack != null) MenuStartAutoAttack.IsEnabled = false;
         if (MenuStopAutoAttack != null) MenuStopAutoAttack.IsEnabled = false;
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_AUTO_ATTACK, new IntPtr(1), IntPtr.Zero);
+                PostToChild(info, WM_SKUA_AUTO_ATTACK, new IntPtr(1), IntPtr.Zero);
 
         await Task.Delay(2000);
 
@@ -187,9 +193,9 @@ public partial class TabbedHostWindow
         if (MenuStartAutoAttack != null) MenuStartAutoAttack.IsEnabled = false;
         if (MenuStopAutoAttack != null) MenuStopAutoAttack.IsEnabled = false;
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_AUTO_ATTACK, new IntPtr(0), IntPtr.Zero);
+                PostToChild(info, WM_SKUA_AUTO_ATTACK, new IntPtr(0), IntPtr.Zero);
 
         await Task.Delay(2000);
 
@@ -197,6 +203,7 @@ public partial class TabbedHostWindow
         if (MenuStopAutoAttack != null) MenuStopAutoAttack.IsEnabled = true;
     }
 
+    // This window's tabs only: every host window gets the LoadScriptMessage and tells its own.
     private void BroadcastScriptAction(string scriptPath, int msg)
     {
         try
@@ -208,7 +215,7 @@ public partial class TabbedHostWindow
             {
                 if (info.ChildHwnd != IntPtr.Zero)
                 {
-                    PostMessage(info.ChildHwnd, (uint)msg, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, msg, IntPtr.Zero, IntPtr.Zero);
                 }
             }
         }
@@ -229,14 +236,14 @@ public partial class TabbedHostWindow
         if (menuItem != null) menuItem.IsEnabled = false;
 
         int count = 1;
-        int total = _tabs.Values.Count(i => i.ChildHwnd != IntPtr.Zero);
+        int total = ArmyTabs.Count(i => i.ChildHwnd != IntPtr.Zero);
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
         {
             if (info.ChildHwnd != IntPtr.Zero)
             {
                 if (menuItem != null) menuItem.Header = $"Logging in... ({count}/{total})";
-                PostMessage(info.ChildHwnd, WM_SKUA_LOGIN, IntPtr.Zero, IntPtr.Zero);
+                PostToChild(info, WM_SKUA_LOGIN, IntPtr.Zero, IntPtr.Zero);
                 await Task.Delay(2000);
                 count++;
             }
@@ -251,9 +258,9 @@ public partial class TabbedHostWindow
 
     private void MenuItem_LogoutAll_Click(object? sender, RoutedEventArgs e)
     {
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_LOGOUT, IntPtr.Zero, IntPtr.Zero);
+                PostToChild(info, WM_SKUA_LOGOUT, IntPtr.Zero, IntPtr.Zero);
     }
 
     private string _lastAcceptQuestId = "";
@@ -332,9 +339,9 @@ public partial class TabbedHostWindow
             string tempFile = TabHostFiles.ChangeServer;
             File.WriteAllText(tempFile, targetServer);
             int sentCount = 0;
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
-                if (info.ChildHwnd != IntPtr.Zero && PostMessage(info.ChildHwnd, WM_SKUA_CHANGE_SERVER, IntPtr.Zero, IntPtr.Zero))
+                if (info.ChildHwnd != IntPtr.Zero && PostToChild(info, WM_SKUA_CHANGE_SERVER, IntPtr.Zero, IntPtr.Zero))
                     sentCount++;
             }
 
@@ -362,9 +369,9 @@ public partial class TabbedHostWindow
                 string tempFile = TabHostFiles.AcceptQuest;
                 System.IO.File.WriteAllLines(tempFile, new[] { questId, "-1" });
 
-                foreach (var info in _tabs.Values)
+                foreach (var info in ArmyTabs)
                     if (info.ChildHwnd != IntPtr.Zero)
-                        PostMessage(info.ChildHwnd, WM_SKUA_ACCEPT_QUEST, IntPtr.Zero, IntPtr.Zero);
+                        PostToChild(info, WM_SKUA_ACCEPT_QUEST, IntPtr.Zero, IntPtr.Zero);
             }
         }
     }

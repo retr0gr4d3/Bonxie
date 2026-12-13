@@ -192,14 +192,12 @@ public partial class MainWindow : Window
         _flash = Ioc.Default.GetRequiredService<IFlashUtil>();
         _options = Ioc.Default.GetRequiredService<IScriptOption>();
         _startup = Ioc.Default.GetRequiredService<SkuaStartupHandler>();
-#if IS_WINDOWS
         _options.PropertyChanged += (s, e) =>
         {
             // The tab host keeps Army Control's Show FPS checkbox; tell it when this tab changes ShowFPS itself.
             if (e.PropertyName == nameof(IScriptOption.ShowFPS) && !_applyingHostOption && HotKeys.HostHwnd != IntPtr.Zero)
-                PostMessage(HotKeys.HostHwnd, WM_SKUA_CHILD_OPTION, new IntPtr(11), new IntPtr(_options.ShowFPS ? 1 : 0));
+                TabChannel.PostToHost(WM_SKUA_CHILD_OPTION, new IntPtr(11), new IntPtr(_options.ShowFPS ? 1 : 0));
         };
-#endif
         
         DataContext = _mainViewModel;
         Skua.Shared.Avalonia.Controls.Shell.WindowTitleBar.SetArtworkPath(Ioc.Default.GetRequiredService<ISettingsService>().GetShared().TitleBarArtworkPath);
@@ -772,11 +770,76 @@ public partial class MainWindow : Window
             return result;
         }
 
+        if (TryHandleTabMessage(uMsg, wParam, lParam, out IntPtr handledResult))
+            return handledResult;
+
+        if (uMsg == 0x004A /* WM_COPYDATA */)
+        {
+            try
+            {
+                if (lParam != IntPtr.Zero)
+                {
+                    var cds = Marshal.PtrToStructure<HotKeys.COPYDATASTRUCT>(lParam);
+                    if (cds.dwData == (IntPtr)0x484B && cds.lpData != IntPtr.Zero)
+                    {
+                        string? actionName = Marshal.PtrToStringUni(cds.lpData);
+                        if (!string.IsNullOrEmpty(actionName))
+                        {
+                            ExecuteTabAction(actionName);
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    // Avalonia's Position setter reads the new monitor's DPI into the window without raising ScalingChanged, so
+    // the mouse can be mapped at one scale while layout and drawing use another (clicks land beside the buttons).
+    // When either scale disagrees with the DPI Windows gives this window, replay WM_DPICHANGED with that DPI and
+    // the current rect: Avalonia then updates both, and the window keeps its size.
+    private void SyncScalingWithWindowDpi(IntPtr hWnd)
+    {
+        _scalingCheckQueued = false;
+        uint dpi = GetDpiForWindow(hWnd);
+        if (dpi == 0 || !GetWindowRect(hWnd, out RECT current))
+            return;
+
+        // On Windows, DesktopScaling is the scale Avalonia maps the mouse with; RenderScaling is the one layout uses.
+        double windowScaling = dpi / 96.0;
+        double inputScaling = DesktopScaling;
+        if (Math.Abs(RenderScaling - windowScaling) < 0.001 && Math.Abs(inputScaling - windowScaling) < 0.001)
+            return;
+
+        Trace.WriteLine($"Bonxie scaling resync: layout {RenderScaling}, input {inputScaling}, window DPI {dpi}");
+        IntPtr rect = Marshal.AllocHGlobal(Marshal.SizeOf<RECT>());
+        try
+        {
+            Marshal.StructureToPtr(current, rect, false);
+            SendMessage(hWnd, WM_DPICHANGED, new IntPtr((int)((dpi << 16) | dpi)), rect);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(rect);
+        }
+    }
+#endif
+
+    /// <summary>
+    /// The tab host's messages (WM_SKUA_*). On Windows they come as window messages; elsewhere through
+    /// <see cref="TabChannel"/>. Runs on the UI thread. Returns false for a message that isn't one of them.
+    /// </summary>
+    private bool TryHandleTabMessage(uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr result)
+    {
+        result = IntPtr.Zero;
         if (uMsg == WM_SKUA_GAMEONLY)
         {
             bool on = wParam != IntPtr.Zero;
             Dispatcher.UIThread.Post(() => ApplyGameOnly(on));
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
 
         if (uMsg == WM_SKUA_GRIDVIEW)
@@ -802,7 +865,7 @@ public partial class MainWindow : Window
                 }
                 catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_LOGIN)
         {
@@ -813,12 +876,12 @@ public partial class MainWindow : Window
                 string targetServer = string.IsNullOrWhiteSpace(options.ReloginServer) ? "Twilly" : options.ReloginServer;
                 servers.Relogin(targetServer);
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_LOGOUT)
         {
             Ioc.Default.GetRequiredService<IScriptServers>().Logout();
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_CHANGE_SERVER)
         {
@@ -839,7 +902,7 @@ public partial class MainWindow : Window
                     Trace.WriteLine($"Army Control server change failed: {ex.GetType().Name}: {ex.Message}");
                 }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_JUMP_MAP)
         {
@@ -870,7 +933,7 @@ public partial class MainWindow : Window
                     }
                 } catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_JUMP_HOUSE)
         {
@@ -885,7 +948,7 @@ public partial class MainWindow : Window
                 }
                 catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_JUMP_PLAYER)
         {
@@ -902,7 +965,7 @@ public partial class MainWindow : Window
                     }
                 } catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_LOAD_SCRIPT)
         {
@@ -926,7 +989,7 @@ public partial class MainWindow : Window
                     }
                 } catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_SET_OPTION)
         {
@@ -970,7 +1033,7 @@ public partial class MainWindow : Window
                     }
                     break;
             }
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_START_SCRIPT)
         {
@@ -980,7 +1043,7 @@ public partial class MainWindow : Window
                 if (!sm.ScriptManager.ScriptRunning && sm.ToggleScriptCommand.CanExecute(null))
                     sm.ToggleScriptCommand.Execute(null);
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_STOP_SCRIPT)
         {
@@ -993,7 +1056,7 @@ public partial class MainWindow : Window
                 else if (sm.ScriptManager.ScriptRunning && sm.ToggleScriptCommand.CanExecute(null))
                     sm.ToggleScriptCommand.Execute(null);
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_ARMY_SCHEDULER)
         {
@@ -1094,7 +1157,7 @@ public partial class MainWindow : Window
                 }
                 catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_ARMY_SCHEDULER_STOP)
         {
@@ -1104,12 +1167,12 @@ public partial class MainWindow : Window
                 if (scheduler.StopQueueCommand.CanExecute(null))
                     scheduler.StopQueueCommand.Execute(null);
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_CHECK_LOGIN)
         {
             var bot = Ioc.Default.GetRequiredService<IScriptInterface>();
-            return new IntPtr(bot.Player.LoggedIn ? 1 : 0);
+            { result = new IntPtr(bot.Player.LoggedIn ? 1 : 0); return true; }
         }
         else if (uMsg == WM_SKUA_ACCEPT_QUEST)
         {
@@ -1132,7 +1195,7 @@ public partial class MainWindow : Window
                     }
                 } catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_AUTO_ATTACK)
         {
@@ -1145,7 +1208,7 @@ public partial class MainWindow : Window
                 else
                     StrongReferenceMessenger.Default.Send<StopAutoMessage>();
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == WM_SKUA_THROTTLE)
         {
@@ -1189,7 +1252,7 @@ public partial class MainWindow : Window
                 }
                 catch { }
             }
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == HotKeys.WM_SKUA_OPEN_BANK)
         {
@@ -1201,7 +1264,7 @@ public partial class MainWindow : Window
                 }
                 catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == HotKeys.WM_SKUA_EXECUTE_HOTKEY)
         {
@@ -1221,7 +1284,7 @@ public partial class MainWindow : Window
                     catch { }
                 });
             }
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
         else if (uMsg == HotKeys.WM_SKUA_RELOAD_HOTKEYS)
         {
@@ -1233,70 +1296,50 @@ public partial class MainWindow : Window
                 }
                 catch { }
             });
-            return IntPtr.Zero;
+            { result = IntPtr.Zero; return true; }
         }
-        else if (uMsg == 0x004A /* WM_COPYDATA */)
+        else if (uMsg == TabChannel.WM_SKUA_SET_HOST)
+        {
+            // Moved to another host window (a tab dragged between windows).
+            HotKeys.HostHwnd = wParam;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Off Windows, as a tab of a host: answers the host's messages through <see cref="TabChannel"/>, and takes the
+    /// keyboard when clicked (the window manager only gives it to the host's top-level window).
+    /// </summary>
+    public void AttachToTabHost(IntPtr ownWindow)
+    {
+        TabChannel.StartClientServer(
+            (msg, wParam, lParam) => Dispatcher.UIThread.InvokeAsync(() =>
+                TryHandleTabMessage((uint)msg, wParam, lParam, out IntPtr result) ? result : IntPtr.Zero).GetTask(),
+            ExecuteTabAction);
+
+        if (ownWindow != IntPtr.Zero)
+        {
+            AddHandler(global::Avalonia.Input.InputElement.PointerPressedEvent,
+                (_, _) => Controls.X11Embed.Focus(ownWindow),
+                global::Avalonia.Interactivity.RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+    }
+
+    /// <summary>Runs a hotkey action the host forwarded by name.</summary>
+    private static void ExecuteTabAction(string actionName)
+    {
+        Dispatcher.UIThread.Post(() =>
         {
             try
             {
-                if (lParam != IntPtr.Zero)
-                {
-                    var cds = Marshal.PtrToStructure<HotKeys.COPYDATASTRUCT>(lParam);
-                    if (cds.dwData == (IntPtr)0x484B && cds.lpData != IntPtr.Zero)
-                    {
-                        string? actionName = Marshal.PtrToStringUni(cds.lpData);
-                        if (!string.IsNullOrEmpty(actionName))
-                        {
-                            Dispatcher.UIThread.Post(() =>
-                            {
-                                try
-                                {
-                                    if (actionName == "OpenBank")
-                                        Ioc.Default.GetRequiredService<IScriptBank>().Open();
-                                    else
-                                        HotKeys.ExecuteHotkeyActionDirect(actionName);
-                                }
-                                catch { }
-                            });
-                            return (IntPtr)1;
-                        }
-                    }
-                }
+                if (actionName == "OpenBank")
+                    Ioc.Default.GetRequiredService<IScriptBank>().Open();
+                else
+                    HotKeys.ExecuteHotkeyActionDirect(actionName);
             }
             catch { }
-        }
-        
-        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        });
     }
-
-    // Avalonia's Position setter reads the new monitor's DPI into the window without raising ScalingChanged, so
-    // the mouse can be mapped at one scale while layout and drawing use another (clicks land beside the buttons).
-    // When either scale disagrees with the DPI Windows gives this window, replay WM_DPICHANGED with that DPI and
-    // the current rect: Avalonia then updates both, and the window keeps its size.
-    private void SyncScalingWithWindowDpi(IntPtr hWnd)
-    {
-        _scalingCheckQueued = false;
-        uint dpi = GetDpiForWindow(hWnd);
-        if (dpi == 0 || !GetWindowRect(hWnd, out RECT current))
-            return;
-
-        // On Windows, DesktopScaling is the scale Avalonia maps the mouse with; RenderScaling is the one layout uses.
-        double windowScaling = dpi / 96.0;
-        double inputScaling = DesktopScaling;
-        if (Math.Abs(RenderScaling - windowScaling) < 0.001 && Math.Abs(inputScaling - windowScaling) < 0.001)
-            return;
-
-        Trace.WriteLine($"Bonxie scaling resync: layout {RenderScaling}, input {inputScaling}, window DPI {dpi}");
-        IntPtr rect = Marshal.AllocHGlobal(Marshal.SizeOf<RECT>());
-        try
-        {
-            Marshal.StructureToPtr(current, rect, false);
-            SendMessage(hWnd, WM_DPICHANGED, new IntPtr((int)((dpi << 16) | dpi)), rect);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(rect);
-        }
-    }
-#endif
 }

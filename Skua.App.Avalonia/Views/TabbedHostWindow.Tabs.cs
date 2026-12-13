@@ -6,6 +6,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CommunityToolkit.Mvvm.DependencyInjection;
 using CommunityToolkit.Mvvm.Messaging;
 using Material.Icons;
@@ -49,14 +50,19 @@ public partial class TabbedHostWindow
         {
             CompleteTabLaunch(info, false);
             _tabs.Remove(tab);
+            if (_dragInfo == info)
+                EndTabDrag(cancelled: true);
+            RemoveEmbeddedClient(info);
+            TabChannel.Forget(info.Pid);
             Task.Run(() =>
             {
                 try
                 {
-                    if (info.ChildHwnd != IntPtr.Zero)
+                    if (OperatingSystem.IsWindows() && info.ChildHwnd != IntPtr.Zero)
                         ShowWindow(info.ChildHwnd, SW_HIDE);
+                    // Windows ends the client's game player through the job object; elsewhere it has to go with the client here.
                     if (info.Process != null && !info.Process.HasExited)
-                        info.Process.Kill();
+                        info.Process.Kill(entireProcessTree: !OperatingSystem.IsWindows());
                     if (info.Process != null)
                     {
                         try { File.Delete(TabHostFiles.UsernameOf(info.Process.Id)); } catch { }
@@ -78,7 +84,14 @@ public partial class TabbedHostWindow
 
             // Army Queue passes this flag so its monitored host process exits after the
             // final account finishes. Without it, keep the normal reusable tab host open.
-            if (_initialArgs.Contains("--exit-on-script-stop", StringComparer.OrdinalIgnoreCase))
+            if (s_exitWhenEmpty)
+            {
+                Close();
+                return;
+            }
+
+            // Like a browser: a window whose last tab closes goes away while other windows remain.
+            if (s_windows.Any(w => w != this && !w._isClosing))
             {
                 Close();
                 return;
@@ -121,11 +134,10 @@ public partial class TabbedHostWindow
     {
         clientArgs ??= Array.Empty<string>();
 
+        // "User N" names are numbered across all of this host's windows, so a tab keeps a unique name when it moves.
         int availableId = 1;
-        var currentTitles = InstancesTabControl.Items.OfType<TabItem>()
-            .Select(t => t.Header as StackPanel)
-            .Where(p => p != null)
-            .Select(p => p!.Children.OfType<TextBlock>().FirstOrDefault(tb => tb.Text != "✕")?.Text)
+        var currentTitles = AllTabs
+            .Select(t => t.TitleBlock?.Text)
             .Where(t => t != null && (t.StartsWith("User ") || t.StartsWith("Skua ")))
             .Select(t =>
             {
@@ -172,6 +184,199 @@ public partial class TabbedHostWindow
             }
         }
 
+        TabInfo info = new()
+        {
+            Username = accountUsername,
+            LaunchCompletion = launchCompletion,
+            AccountReservation = accountReservation
+        };
+        TabItem newTab = CreateTabItem(info, tabName);
+
+        InstancesTabControl.Items.Add(newTab);
+        if (InstancesTabControl.SelectedItem == null)
+        {
+            InstancesTabControl.SelectedItem = newTab;
+        }
+        Dispatcher.UIThread.Post(() =>
+        {
+            TabScrollViewer.Offset = new Vector(Math.Max(0, TabScrollViewer.Extent.Width - TabScrollViewer.Viewport.Width), 0);
+            UpdateTabScrollButtons();
+        }, DispatcherPriority.Background);
+
+        _tabs[newTab] = info;
+
+        EnqueueSpawn(() =>
+        {
+            if (_isClosing || !_tabs.ContainsKey(newTab))
+            {
+                info.AccountReservation?.Dispose();
+                info.AccountReservation = null;
+                CompleteTabLaunch(info, false);
+                _isSpawning = false;
+                ProcessNextSpawn();
+                return;
+            }
+
+            Process p = new Process();
+            string exePath = Process.GetCurrentProcess().MainModule?.FileName ?? "";
+            if (exePath.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) || exePath.EndsWith("dotnet", StringComparison.OrdinalIgnoreCase))
+            {
+                p.StartInfo.FileName = exePath;
+                p.StartInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Bonxie.dll"));
+            }
+            else
+            {
+                p.StartInfo.FileName = exePath;
+            }
+            p.StartInfo.ArgumentList.Add("--embed");
+            // Windows: the window the client tells it is ready. X11: the hidden window the client waits in.
+            p.StartInfo.ArgumentList.Add((OperatingSystem.IsWindows() ? _hostHwnd : ParkingWindow).ToInt64().ToString());
+            p.StartInfo.ArgumentList.Add("--host-pid");
+            p.StartInfo.ArgumentList.Add(Process.GetCurrentProcess().Id.ToString());
+            if (!string.IsNullOrWhiteSpace(App.HostInstanceId))
+            {
+                p.StartInfo.ArgumentList.Add("--host-instance");
+                p.StartInfo.ArgumentList.Add(App.HostInstanceId);
+            }
+
+            // The password and token go to the tab's process in its environment, not on its command line.
+            foreach (string arg in Skua.Core.Utils.StartupSecrets.MoveToEnvironment(clientArgs, p.StartInfo.Environment))
+            {
+                if (!string.IsNullOrEmpty(arg))
+                    p.StartInfo.ArgumentList.Add(arg);
+            }
+
+            p.EnableRaisingEvents = true;
+            p.Exited += (s, e) =>
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    CompleteTabLaunch(info, false);
+                    info.AccountReservation?.Dispose();
+                    info.AccountReservation = null;
+                    // The tab may have moved to another window since.
+                    TabbedHostWindow owner = info.Owner ?? this;
+                    if (!owner._isClosing)
+                        owner.CloseTab(info.Tab ?? newTab);
+                    foreach (TabbedHostWindow window in s_windows.ToList())
+                        window.UpdateQuickLaunchStatuses();
+                });
+            };
+
+            try
+            {
+                p.Start();
+            }
+            catch (Exception ex)
+            {
+                p.Dispose();
+                CompleteTabLaunch(info, false);
+                info.AccountReservation?.Dispose();
+                info.AccountReservation = null;
+                _isSpawning = false;
+                Trace.WriteLine($"Bonxie failed to start child process for tab '{tabName}': {ex}");
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_tabs.ContainsKey(newTab))
+                        CloseTab(newTab);
+                    ProcessNextSpawn();
+                }, DispatcherPriority.Background);
+                return;
+            }
+
+            info.Process = p;
+            info.Pid = p.Id;
+
+            // A client that never reports a logged-in identity must not hold the account
+            // reservation forever. Terminate the stalled child so a retry can acquire it.
+            if (!string.IsNullOrWhiteSpace(accountUsername))
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(3));
+                    if (p.HasExited || !string.IsNullOrWhiteSpace(GetProcessLoggedInUsername(info)))
+                        return;
+
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (p.HasExited || !string.IsNullOrWhiteSpace(GetProcessLoggedInUsername(info)))
+                            return;
+
+                        CompleteTabLaunch(info, false);
+                        try { p.Kill(entireProcessTree: true); } catch { }
+                    });
+                });
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    EnsureChildJobObject();
+                    if (_childJobHandle != IntPtr.Zero)
+                        AssignProcessToJobObject(_childJobHandle, p.Handle);
+                }
+                catch { }
+            }
+            HotKeys.RegisterSkuaPid((uint)p.Id);
+
+            int pid = p.Id;
+            Task.Run(async () =>
+            {
+                bool childWindowFound = false;
+
+                // Off Windows the client says when its window is ready (WM_SKUA_CHILD_READY through the pipe), and a
+                // client starts slower there; give it longer before the next tab starts anyway.
+                int attempts = OperatingSystem.IsWindows() ? 120 : 600;
+                for (int attempt = 0; attempt < attempts && !p.HasExited && info.ChildHwnd == IntPtr.Zero && !_isClosing; attempt++)
+                {
+                    await Task.Delay(50);
+
+                    if (info.ChildHwnd != IntPtr.Zero)
+                    {
+                        childWindowFound = true;
+                        break;
+                    }
+
+                    IntPtr childHwnd = OperatingSystem.IsWindows() ? FindWindowByProcessId(pid) : IntPtr.Zero;
+                    if (childHwnd != IntPtr.Zero)
+                    {
+                        childWindowFound = true;
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (!_isClosing && info.ChildHwnd == IntPtr.Zero)
+                                AttachChildWindow(info, childHwnd);
+                        });
+                        break;
+                    }
+                }
+
+                // AttachChildWindow advances the spawn queue itself. Do not advance it again
+                // when a window was found but its UI-thread attachment has not run yet.
+                if (!childWindowFound && info.ChildHwnd == IntPtr.Zero)
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (info.ChildHwnd == IntPtr.Zero)
+                        {
+                            _isSpawning = false;
+                            ProcessNextSpawn();
+                        }
+                    });
+                }
+            });
+        });
+
+        return true;
+    }
+
+    /// <summary>
+    /// Builds the tab for <paramref name="info"/>'s client in this window: its header (rename, close), menu, and the
+    /// drag that reorders it, moves it into another window or into one of its own. A tab moving between windows
+    /// gets a new TabItem from the window it moves to, so all of this acts on that window.
+    /// </summary>
+    private TabItem CreateTabItem(TabInfo info, string tabName)
+    {
         #region Tab Header UI
 
         StackPanel headerPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -242,13 +447,6 @@ public partial class TabbedHostWindow
         closeBtn.PointerEntered += (s, ev) => { closeTxt.Foreground = Brushes.White; closeBtn.Background = new SolidColorBrush(Color.Parse("#EF4444")); };
         closeBtn.PointerExited += (s, ev) => { closeTxt[!TextBlock.ForegroundProperty] = new global::Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("SkuaMutedTextBrush"); closeBtn.Background = Brushes.Transparent; };
 
-        TabInfo info = new()
-        {
-            Username = accountUsername,
-            LaunchCompletion = launchCompletion,
-            AccountReservation = accountReservation
-        };
-
         Action closeEditMode = () =>
         {
             if (!editTitle.IsVisible) return;
@@ -297,171 +495,9 @@ public partial class TabbedHostWindow
         #endregion Tab Header UI
 
         TabItem newTab = new TabItem { Header = headerPanel };
-        DragDrop.SetAllowDrop(newTab, true);
-
-        InstancesTabControl.Items.Add(newTab);
-        if (InstancesTabControl.SelectedItem == null)
-        {
-            InstancesTabControl.SelectedItem = newTab;
-        }
-        Dispatcher.UIThread.Post(() =>
-        {
-            TabScrollViewer.Offset = new Vector(Math.Max(0, TabScrollViewer.Extent.Width - TabScrollViewer.Viewport.Width), 0);
-            UpdateTabScrollButtons();
-        }, DispatcherPriority.Background);
-
-        _tabs[newTab] = info;
-
-        EnqueueSpawn(() =>
-        {
-            if (_isClosing || !_tabs.ContainsKey(newTab))
-            {
-                info.AccountReservation?.Dispose();
-                info.AccountReservation = null;
-                CompleteTabLaunch(info, false);
-                _isSpawning = false;
-                ProcessNextSpawn();
-                return;
-            }
-
-            Process p = new Process();
-            string exePath = Process.GetCurrentProcess().MainModule?.FileName ?? "";
-            if (exePath.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) || exePath.EndsWith("dotnet", StringComparison.OrdinalIgnoreCase))
-            {
-                p.StartInfo.FileName = exePath;
-                p.StartInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Bonxie.dll"));
-            }
-            else
-            {
-                p.StartInfo.FileName = exePath;
-            }
-            p.StartInfo.ArgumentList.Add("--embed");
-            p.StartInfo.ArgumentList.Add(_hostHwnd.ToInt64().ToString());
-            p.StartInfo.ArgumentList.Add("--host-pid");
-            p.StartInfo.ArgumentList.Add(Process.GetCurrentProcess().Id.ToString());
-            if (!string.IsNullOrWhiteSpace(App.HostInstanceId))
-            {
-                p.StartInfo.ArgumentList.Add("--host-instance");
-                p.StartInfo.ArgumentList.Add(App.HostInstanceId);
-            }
-
-            // The password and token go to the tab's process in its environment, not on its command line.
-            foreach (string arg in Skua.Core.Utils.StartupSecrets.MoveToEnvironment(clientArgs, p.StartInfo.Environment))
-            {
-                if (!string.IsNullOrEmpty(arg))
-                    p.StartInfo.ArgumentList.Add(arg);
-            }
-
-            p.EnableRaisingEvents = true;
-            p.Exited += (s, e) =>
-            {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    CompleteTabLaunch(info, false);
-                    info.AccountReservation?.Dispose();
-                    info.AccountReservation = null;
-                    if (!_isClosing)
-                        CloseTab(newTab);
-                    UpdateQuickLaunchStatuses();
-                });
-            };
-
-            try
-            {
-                p.Start();
-            }
-            catch (Exception ex)
-            {
-                p.Dispose();
-                CompleteTabLaunch(info, false);
-                info.AccountReservation?.Dispose();
-                info.AccountReservation = null;
-                _isSpawning = false;
-                Trace.WriteLine($"Bonxie failed to start child process for tab '{tabName}': {ex}");
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (_tabs.ContainsKey(newTab))
-                        CloseTab(newTab);
-                    ProcessNextSpawn();
-                }, DispatcherPriority.Background);
-                return;
-            }
-
-            info.Process = p;
-
-            // A client that never reports a logged-in identity must not hold the account
-            // reservation forever. Terminate the stalled child so a retry can acquire it.
-            if (!string.IsNullOrWhiteSpace(accountUsername))
-            {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(TimeSpan.FromMinutes(3));
-                    if (p.HasExited || !string.IsNullOrWhiteSpace(GetProcessLoggedInUsername(info)))
-                        return;
-
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (p.HasExited || !string.IsNullOrWhiteSpace(GetProcessLoggedInUsername(info)))
-                            return;
-
-                        CompleteTabLaunch(info, false);
-                        try { p.Kill(entireProcessTree: true); } catch { }
-                    });
-                });
-            }
-
-            try
-            {
-                EnsureChildJobObject();
-                if (_childJobHandle != IntPtr.Zero)
-                    AssignProcessToJobObject(_childJobHandle, p.Handle);
-            }
-            catch { }
-            HotKeys.RegisterSkuaPid((uint)p.Id);
-
-            int pid = p.Id;
-            Task.Run(async () =>
-            {
-                bool childWindowFound = false;
-
-                for (int attempt = 0; attempt < 120 && !p.HasExited && info.ChildHwnd == IntPtr.Zero && !_isClosing; attempt++)
-                {
-                    await Task.Delay(50);
-
-                    if (info.ChildHwnd != IntPtr.Zero)
-                    {
-                        childWindowFound = true;
-                        break;
-                    }
-
-                    IntPtr childHwnd = FindWindowByProcessId(pid);
-                    if (childHwnd != IntPtr.Zero)
-                    {
-                        childWindowFound = true;
-                        Dispatcher.UIThread.Post(() =>
-                        {
-                            if (!_isClosing && info.ChildHwnd == IntPtr.Zero)
-                                AttachChildWindow(info, childHwnd);
-                        });
-                        break;
-                    }
-                }
-
-                // AttachChildWindow advances the spawn queue itself. Do not advance it again
-                // when a window was found but its UI-thread attachment has not run yet.
-                if (!childWindowFound && info.ChildHwnd == IntPtr.Zero)
-                {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (info.ChildHwnd == IntPtr.Zero)
-                        {
-                            _isSpawning = false;
-                            ProcessNextSpawn();
-                        }
-                    });
-                }
-            });
-        });
+        info.Tab = newTab;
+        info.Owner = this;
+        info.TitleBlock = title;
 
         #region Tab Interactions
 
@@ -498,6 +534,22 @@ public partial class TabbedHostWindow
         ctx.Items.Add(closeRightItem);
         ctx.Items.Add(new Separator());
 
+        // The menu way to do what dragging a tab does: into a window of its own, or into another window.
+        MenuItem moveToNewWindowItem = new MenuItem
+        {
+            Header = "Move to New Window",
+            Icon = new MaterialIcon { Kind = MaterialIconKind.OpenInNew, Width = 14, Height = 14 }
+        };
+        moveToNewWindowItem.Click += (s, ev) => MoveTabToNewWindow(info, null);
+        MenuItem moveToWindowItem = new MenuItem
+        {
+            Header = "Move to Window",
+            Icon = new MaterialIcon { Kind = MaterialIconKind.WindowRestore, Width = 14, Height = 14 }
+        };
+        ctx.Items.Add(moveToNewWindowItem);
+        ctx.Items.Add(moveToWindowItem);
+        ctx.Items.Add(new Separator());
+
         MenuItem addToGroupItem = new MenuItem
         {
             Header = "Add to Group",
@@ -508,6 +560,7 @@ public partial class TabbedHostWindow
         void UpdateGroupSubMenu()
         {
             PopulateAddToGroupMenu(addToGroupItem, newTab, info, title.Text);
+            PopulateMoveTabMenu(info, moveToNewWindowItem, moveToWindowItem);
         }
 
         UpdateGroupSubMenu();
@@ -517,8 +570,6 @@ public partial class TabbedHostWindow
         headerPanel.ContextMenu = ctx;
         newTab.ContextMenu = ctx;
 
-        Point startPoint = new Point();
-        PointerPressedEventArgs? dragStartEvent = null;
         headerPanel.PointerPressed += (s, ev) =>
         {
             var prop = ev.GetCurrentPoint(headerPanel).Properties;
@@ -531,8 +582,6 @@ public partial class TabbedHostWindow
             if (!prop.IsLeftButtonPressed)
                 return;
 
-            startPoint = ev.GetPosition(null);
-            dragStartEvent = ev;
             InstancesTabControl.SelectedItem = newTab;
 
             if (_isGridViewEnabled)
@@ -543,7 +592,7 @@ public partial class TabbedHostWindow
                 {
                     if (tInfo.ChildHwnd != IntPtr.Zero)
                     {
-                        PostMessage(tInfo.ChildHwnd, WM_SKUA_GRIDVIEW, IntPtr.Zero, IntPtr.Zero);
+                        PostToChild(tInfo, WM_SKUA_GRIDVIEW, IntPtr.Zero, IntPtr.Zero);
                     }
                 }
                 DoReposition();
@@ -559,39 +608,27 @@ public partial class TabbedHostWindow
             }
         };
 
-        headerPanel.PointerReleased += (s, ev) => dragStartEvent = null;
-
-        headerPanel.PointerMoved += async (s, ev) =>
+        // The drag starts anywhere on the tab (its padding too), not on the close button or the rename box. TabItem
+        // handles its presses itself (selection), hence handledEventsToo.
+        newTab.AddHandler(InputElement.PointerPressedEvent, (s, ev) =>
         {
-            if (editTitle.IsVisible) return;
-
-            if (ev.GetCurrentPoint(null).Properties.IsLeftButtonPressed)
-            {
-                Point mousePos = ev.GetPosition(null);
-                Vector diff = startPoint - mousePos;
-                if ((Math.Abs(diff.X) > 4 || Math.Abs(diff.Y) > 4) && dragStartEvent is { } dragStart)
-                {
-                    dragStartEvent = null;
-                    DataTransfer dragData = new();
-                    dragData.Add(DataTransferItem.Create(TabItemDataFormat, newTab));
-                    await DragDrop.DoDragDropAsync(dragStart, dragData, DragDropEffects.Move);
-                }
-            }
-        };
-
-        newTab.AddHandler(DragDrop.DropEvent, (s, ev) =>
+            if (!ev.GetCurrentPoint(newTab).Properties.IsLeftButtonPressed || editTitle.IsVisible)
+                return;
+            if (ev.Source is Visual pressed && (closeBtn == pressed || closeBtn.IsVisualAncestorOf(pressed)))
+                return;
+            BeginTabDragCandidate(info, newTab, ev);
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
+        newTab.AddHandler(InputElement.PointerMovedEvent, (s, ev) =>
         {
-            if (ev.DataTransfer.TryGetValue(TabItemDataFormat) is TabItem droppedTab && droppedTab != newTab)
-            {
-                int targetIndex = InstancesTabControl.Items.IndexOf(newTab);
-                InstancesTabControl.Items.Remove(droppedTab);
-                InstancesTabControl.Items.Insert(targetIndex, droppedTab);
-                InstancesTabControl.SelectedItem = droppedTab;
-            }
-        });
+            if (!editTitle.IsVisible)
+                OnTabDragMoved(info, newTab, ev);
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
+        newTab.AddHandler(InputElement.PointerReleasedEvent, (s, ev) => OnTabDragReleased(info, ev), RoutingStrategies.Bubble, handledEventsToo: true);
+        newTab.AddHandler(InputElement.PointerCaptureLostEvent, (s, ev) => OnTabDragCaptureLost(info, ev), RoutingStrategies.Direct | RoutingStrategies.Bubble, handledEventsToo: true);
 
         #endregion Tab Interactions
-        return true;
+
+        return newTab;
     }
 
     #region Remote Control Gateway Helpers
@@ -722,9 +759,12 @@ public partial class TabbedHostWindow
     {
         Dispatcher.UIThread.Post(() =>
         {
-            if (FindExistingAccountTab(username) is TabItem existingTab)
+            // The account may already be open here or in another window of this host.
+            foreach (TabbedHostWindow window in s_windows.OrderBy(w => w == this ? 0 : 1).ToList())
             {
-                FocusAccountTab(existingTab);
+                if (window._isClosing || window.FindExistingAccountTab(username) is not TabItem existingTab)
+                    continue;
+                window.FocusAccountTab(existingTab);
                 onCompleted?.Invoke(true);
                 return;
             }
@@ -770,10 +810,10 @@ public partial class TabbedHostWindow
     {
         Dispatcher.UIThread.Post(() =>
         {
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, (uint)WM_SKUA_START_SCRIPT, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_START_SCRIPT, IntPtr.Zero, IntPtr.Zero);
             }
         });
     }
@@ -782,10 +822,10 @@ public partial class TabbedHostWindow
     {
         Dispatcher.UIThread.Post(() =>
         {
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, (uint)WM_SKUA_STOP_SCRIPT, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_STOP_SCRIPT, IntPtr.Zero, IntPtr.Zero);
             }
         });
     }
@@ -795,10 +835,10 @@ public partial class TabbedHostWindow
         Dispatcher.UIThread.Post(() =>
         {
             // Forward option 2 (Headless) with value
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, (uint)WM_SKUA_SET_OPTION, new IntPtr(2), new IntPtr(enabled ? 1 : 0));
+                    PostToChild(info, WM_SKUA_SET_OPTION, new IntPtr(2), new IntPtr(enabled ? 1 : 0));
             }
         });
     }
@@ -807,10 +847,10 @@ public partial class TabbedHostWindow
     {
         Dispatcher.UIThread.Post(() =>
         {
-            foreach (var info in _tabs.Values)
+            foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, (uint)WM_SKUA_LOGIN, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_LOGIN, IntPtr.Zero, IntPtr.Zero);
             }
         });
     }
@@ -869,9 +909,7 @@ public partial class TabbedHostWindow
                     System.IO.File.WriteAllText(tempFile, playlistJson);
                 }
             }
-            foreach (var info in _tabs.Values)
-                if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, WM_SKUA_ARMY_SCHEDULER, IntPtr.Zero, IntPtr.Zero);
+            PostToArmy(WM_SKUA_ARMY_SCHEDULER);
         }
         catch { }
     }
@@ -880,24 +918,23 @@ public partial class TabbedHostWindow
     {
         try
         {
-            foreach (var info in _tabs.Values)
-                if (info.ChildHwnd != IntPtr.Zero)
-                    PostMessage(info.ChildHwnd, WM_SKUA_ARMY_SCHEDULER_STOP, IntPtr.Zero, IntPtr.Zero);
+            PostToArmy(WM_SKUA_ARMY_SCHEDULER_STOP);
         }
         catch { }
     }
 
-    public List<object> GetTabsInfoList()
+    /// <param name="activeChildPid">The tab to report as active when this is one of several host windows; else this window's own.</param>
+    public List<object> GetTabsInfoList(int? activeChildPid = null)
     {
         try
         {
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                return Dispatcher.UIThread.Invoke(() => GetTabsInfoList());
+                return Dispatcher.UIThread.Invoke(() => GetTabsInfoList(activeChildPid));
             }
 
             var list = new List<object>();
-            int activePid = GetActiveChildPid();
+            int activePid = activeChildPid ?? GetActiveChildPid();
             string dir = TabHostFiles.TabsDirectory;
 
             int tabIndex = 1;
