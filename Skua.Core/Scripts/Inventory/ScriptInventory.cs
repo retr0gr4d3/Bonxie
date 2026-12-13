@@ -41,9 +41,13 @@ public partial class ScriptInventory : IScriptInventory
         _lazyMap = map;
         _lazyManager = manager;
         _lazyPlayer = player;
+        _lookup = new(flash, ItemsPath, () => Items);
     }
 
-    [ObjectBinding("world.myAvatar.items", Default = "new()")]
+    private const string ItemsPath = "world.myAvatar.items";
+    private readonly ItemLookup<InventoryItem> _lookup;
+
+    [ObjectBinding(ItemsPath, Default = "new()")]
     private List<InventoryItem> _items;
 
     [ObjectBinding("world.myAvatar.objData.iBagSlots")]
@@ -55,6 +59,15 @@ public partial class ScriptInventory : IScriptInventory
     public int MiscSlots => Flash.Call<int>("inventoryMiscSlots");
     public int MiscUsedSlots => Flash.Call<int>("inventoryMiscUsedSlots");
     public int MiscFreeSlots => MiscSlots - MiscUsedSlots;
+
+    // The item lookups ask the game for the one item, not for the whole inventory: see ItemLookup.
+    public bool Contains(string name, int quantity = 1) => _lookup.Contains(name, quantity);
+
+    public bool Contains(int id, int quantity = 1) => _lookup.Contains(id, quantity);
+
+    public InventoryItem? GetItem(string name) => _lookup.Get(name);
+
+    public InventoryItem? GetItem(int id) => _lookup.Get(id);
 
     public string GetPool(ItemBase item) => Flash.Call<string>("inventoryPool", JsonConvert.SerializeObject(item)) ?? "bag";
 
