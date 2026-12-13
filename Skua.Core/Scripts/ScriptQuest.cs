@@ -324,7 +324,15 @@ public partial class ScriptQuest : ObservableRecipient, IScriptQuest
                && Player.Level >= quest.Level
                && (quest.RequiredClassID <= 0 || Flash.CallGameFunction<int>("world.myAvatar.getCPByID", quest.RequiredClassID) >= quest.RequiredClassPoints)
                && (quest.RequiredFactionId <= 1 || Flash.CallGameFunction<int>("world.myAvatar.getRep", quest.RequiredFactionId) >= quest.RequiredFactionRep)
-               && quest.AcceptRequirements.All(r => Inventory.Contains(r.Name, r.Quantity));
+               && HasAcceptRequirements(quest);
+    }
+
+    // One inventory fetch for all the requirements: Inventory.Contains fetches the whole inventory on every call.
+    private bool HasAcceptRequirements(Quest quest)
+    {
+        List<InventoryItem>? items = null;
+        return quest.AcceptRequirements.All(r => r.Quantity == 0
+            || (items ??= Inventory.Items).Exists(i => i is not null && i.Name == r.Name && (i.Quantity >= r.Quantity || i.Category == ItemCategory.Class)));
     }
 
     public void RegisterQuests(params int[] ids)

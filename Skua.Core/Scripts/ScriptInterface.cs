@@ -308,12 +308,12 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                         return;
                     }
 
-                    InventoryItem? equippedClass = Inventory.Items?.Find(item => item is { Equipped: true, Category: ItemCategory.Class });
+                    int equippedClassId = EquippedClassId();
                     // iCurCP is progress within the current class rank; iCPToRank is that rank's point requirement.
                     int currentClassPoints = Flash.GetGameObject<int>("world.myAvatar.objData.iCurCP", 0);
                     int classPointsToRank = Flash.GetGameObject<int>("world.myAvatar.objData.iCPToRank", 0);
                     Stats.UpdateGameplaySnapshot(Player.XP, Player.RequiredXP, Player.Level, Player.Gold,
-                        equippedClass?.ID ?? 0, currentClassPoints, classPointsToRank, Player.CurrentClassRank, true);
+                        equippedClassId, currentClassPoints, classPointsToRank, Player.CurrentClassRank, true);
                 });
 
                 if (currentInGame)
@@ -374,6 +374,35 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                 Trace.WriteLine($"Error in timer thread: {e.Message}");
             }
         }
+    }
+
+    // Asks for the equipped items only: the whole inventory takes most of a second to fetch, freezing the game
+    // meanwhile. Not Player.CurrentClass: that is null while the player is dead, which would reset the class metrics.
+    private int EquippedClassId()
+    {
+        try
+        {
+            string? equipped = Flash.Call("equippedItems");
+            if (string.IsNullOrEmpty(equipped))
+                return 0;
+
+            return JsonConvert.DeserializeObject<List<InventoryItem>>(equipped)?.Find(item => item is { Category: ItemCategory.Class })?.ID ?? 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    // The logged-in name as the packet handler needs it. Player.Username is a call to the game, and combat and
+    // player-update packets arrive many times a second, so it is read once per login (see "loginResponse").
+    private string? _packetUsername;
+
+    private string PacketUsername()
+    {
+        if (string.IsNullOrEmpty(_packetUsername))
+            _packetUsername = Player.Username;
+        return _packetUsername ?? string.Empty;
     }
 
     // The relogin watchdog (Application Options); read only when a disconnect would trigger it. Not the
@@ -580,7 +609,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                             break;
 
                         case "ct":
-                            dynamic p = data.p?[Player.Username.ToLower()]!;
+                            dynamic p = data.p?[PacketUsername().ToLower()]!;
                             if (p is not null && p.intHP == 0)
                             {
                                 // Combat-state packets can repeat while the player remains dead.
@@ -721,12 +750,13 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                             break;
 
                         case "uotls":
-                            if (Player.Username == (string)data[2] && data[3] == "afk:true")
+                            if (PacketUsername() == (string)data[2] && data[3] == "afk:true")
                                 Messenger.Send<PlayerAFKMessage, int>((int)MessageChannels.GameEvents);
                             break;
 
                         case "loginResponse":
                             _playerDead = false;
+                            _packetUsername = null;
                             if (Flash.IsWorldLoaded)
                                 Stats.GetSpace();
                             Options.CustomName = string.Empty;
