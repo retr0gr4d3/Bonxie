@@ -98,7 +98,9 @@ public partial class MainWindow : Window
     private readonly MainMenuViewModel _mainMenuVm;
     private readonly MainViewModel _mainViewModel;
     private MenuItem? _pluginsMenuItem;
-    private DispatcherTimer? _tabTitleSyncTimer;
+    private System.Threading.CancellationTokenSource? _tabSyncCts;
+    private readonly object _tabFilesLock = new();
+    private bool _tabFilesClosed;
     private bool _isFlashLoaded;
     private bool _initializedOnOpen;
     private bool _windowSetupDone;
@@ -420,95 +422,9 @@ public partial class MainWindow : Window
 #endif
             }
 
-            _tabTitleSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            string lastWrittenUsername = "";
-            _tabTitleSyncTimer.Tick += (s, ev) =>
-            {
-                try
-                {
-                    var bot = Ioc.Default.GetRequiredService<IScriptInterface>();
-                    if (!bot.Player.LoggedIn || string.IsNullOrWhiteSpace(bot.Player.Username))
-                        return;
-
-                    string username = bot.Player.Username;
-                    string dir = TabHostFiles.TabsDirectory;
-                    System.IO.Directory.CreateDirectory(dir);
-
-                    if (username != lastWrittenUsername)
-                    {
-                        lastWrittenUsername = username;
-                        string usernameFile = System.IO.Path.Combine(dir, $"{Environment.ProcessId}.txt");
-                        System.IO.File.WriteAllText(usernameFile, username);
-                    }
-
-                    IScriptMap map = Ioc.Default.GetRequiredService<IScriptMap>();
-                    IScriptPlayer player = Ioc.Default.GetRequiredService<IScriptPlayer>();
-                    IScriptOption options = Ioc.Default.GetRequiredService<IScriptOption>();
-
-                    string mapName = (map.Loaded && !string.IsNullOrWhiteSpace(map.Name)) ? map.Name : "Enter";
-                    string cell = string.IsNullOrWhiteSpace(player.Cell) ? "Enter" : player.Cell;
-                    string pad = string.IsNullOrWhiteSpace(player.Pad) ? "Spawn" : player.Pad;
-
-                    int hp = player.Health;
-                    int maxHp = player.MaxHealth;
-                    int mp = player.Mana;
-                    int maxMp = player.MaxMana;
-                    int level = player.Level;
-                    int gold = player.Gold;
-                    int coins = player.Coins;
-                    string className = player.CurrentClass?.Name ?? "None";
-                    int classRank = player.CurrentClassRank;
-                    bool inCombat = player.InCombat;
-                    bool alive = player.Alive;
-                    bool hasTarget = player.HasTarget;
-                    string targetName = player.Target?.Name ?? string.Empty;
-                    int targetHp = player.Target?.HP ?? 0;
-                    int targetMaxHp = player.Target?.MaxHP ?? 0;
-
-                    // Report the server-assigned room number rather than the internal area ID or requested private-room number.
-                    string room = map.RoomNumber > 0 ? map.RoomNumber.ToString() : string.Empty;
-                    var scriptManager = Ioc.Default.GetService<IScriptManager>();
-                    string serverName = bot.Servers?.LastName ?? string.Empty;
-                    bool isScriptRunning = scriptManager?.ScriptRunning ?? false;
-                    string scriptName = System.IO.Path.GetFileName(scriptManager?.LoadedScript ?? string.Empty);
-
-                    string locationFile = System.IO.Path.Combine(dir, $"{Environment.ProcessId}.location.json");
-                    string temporaryFile = locationFile + ".tmp";
-                    string locationJson = JsonSerializer.Serialize(new
-                    {
-                        Map = mapName,
-                        Room = room,
-                        Cell = cell,
-                        Pad = pad,
-                        Server = serverName,
-                        Username = username,
-                        Level = level,
-                        HP = hp,
-                        MaxHP = maxHp > 0 ? maxHp : (hp > 0 ? hp : 100),
-                        MP = mp,
-                        MaxMP = maxMp > 0 ? maxMp : 100,
-                        Gold = gold,
-                        Coins = coins,
-                        CurrentClass = className,
-                        ClassRank = classRank,
-                        InCombat = inCombat,
-                        Alive = alive,
-                        HasTarget = hasTarget,
-                        TargetName = targetName,
-                        TargetHP = targetHp,
-                        TargetMaxHP = targetMaxHp,
-                        LoggedIn = true,
-                        Playing = true,
-                        ScriptRunning = isScriptRunning,
-                        ScriptName = scriptName,
-                        UpdatedUtc = DateTime.UtcNow
-                    });
-                    System.IO.File.WriteAllText(temporaryFile, locationJson);
-                    System.IO.File.Move(temporaryFile, locationFile, true);
-                }
-                catch { }
-            };
-            _tabTitleSyncTimer.Start();
+            _tabSyncCts = new System.Threading.CancellationTokenSource();
+            System.Threading.CancellationToken tabSyncToken = _tabSyncCts.Token;
+            _ = Task.Run(() => SyncTabFilesAsync(tabSyncToken));
             Skua.App.Avalonia.AppStartup.Options.StartMugetsuSettingsSync();
             _windowSetupDone = true;
         }
@@ -536,28 +452,149 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Reports this client's account, location and status to the tab host, once a second. Runs off the UI thread:
+    /// every value read here is a call to the game, and a slow one would freeze the window.
+    /// </summary>
+    private async Task SyncTabFilesAsync(System.Threading.CancellationToken token)
+    {
+        using System.Threading.PeriodicTimer timer = new(TimeSpan.FromSeconds(1));
+        string lastWrittenUsername = "";
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                try
+                {
+                    IScriptInterface bot = Ioc.Default.GetRequiredService<IScriptInterface>();
+                    IScriptPlayer player = Ioc.Default.GetRequiredService<IScriptPlayer>();
+                    if (!player.LoggedIn)
+                        continue;
+
+                    string username = player.Username;
+                    if (string.IsNullOrWhiteSpace(username))
+                        continue;
+
+                    if (username != lastWrittenUsername)
+                    {
+                        lock (_tabFilesLock)
+                        {
+                            if (_tabFilesClosed)
+                                return;
+                            System.IO.Directory.CreateDirectory(TabHostFiles.TabsDirectory);
+                            System.IO.File.WriteAllText(TabHostFiles.UsernameOf(Environment.ProcessId), username);
+                        }
+                        lastWrittenUsername = username;
+                    }
+
+                    IScriptMap map = Ioc.Default.GetRequiredService<IScriptMap>();
+
+                    string mapName = map.Loaded ? map.Name : string.Empty;
+                    if (string.IsNullOrWhiteSpace(mapName))
+                        mapName = "Enter";
+                    string cell = player.Cell;
+                    if (string.IsNullOrWhiteSpace(cell))
+                        cell = "Enter";
+                    string pad = player.Pad;
+                    if (string.IsNullOrWhiteSpace(pad))
+                        pad = "Spawn";
+
+                    int hp = player.Health;
+                    int maxHp = player.MaxHealth;
+                    int mp = player.Mana;
+                    int maxMp = player.MaxMana;
+                    int level = player.Level;
+                    int gold = player.Gold;
+                    int coins = player.Coins;
+                    string className = player.CurrentClass?.Name ?? "None";
+                    int classRank = player.CurrentClassRank;
+                    bool inCombat = player.InCombat;
+                    bool alive = player.Alive;
+                    bool hasTarget = player.HasTarget;
+                    Skua.Core.Models.Monsters.Monster? target = player.Target;
+
+                    // Report the server-assigned room number rather than the internal area ID or requested private-room number.
+                    int roomNumber = map.RoomNumber;
+                    var scriptManager = Ioc.Default.GetService<IScriptManager>();
+                    string serverName = bot.Servers?.LastName ?? string.Empty;
+                    bool isScriptRunning = scriptManager?.ScriptRunning ?? false;
+                    string scriptName = System.IO.Path.GetFileName(scriptManager?.LoadedScript ?? string.Empty);
+
+                    // Written every tick even when nothing moved: the host ignores a location older than 5 seconds.
+                    string locationJson = JsonSerializer.Serialize(new
+                    {
+                        Map = mapName,
+                        Room = roomNumber > 0 ? roomNumber.ToString() : string.Empty,
+                        Cell = cell,
+                        Pad = pad,
+                        Server = serverName,
+                        Username = username,
+                        Level = level,
+                        HP = hp,
+                        MaxHP = maxHp > 0 ? maxHp : (hp > 0 ? hp : 100),
+                        MP = mp,
+                        MaxMP = maxMp > 0 ? maxMp : 100,
+                        Gold = gold,
+                        Coins = coins,
+                        CurrentClass = className,
+                        ClassRank = classRank,
+                        InCombat = inCombat,
+                        Alive = alive,
+                        HasTarget = hasTarget,
+                        TargetName = target?.Name ?? string.Empty,
+                        TargetHP = target?.HP ?? 0,
+                        TargetMaxHP = target?.MaxHP ?? 0,
+                        LoggedIn = true,
+                        Playing = true,
+                        ScriptRunning = isScriptRunning,
+                        ScriptName = scriptName,
+                        UpdatedUtc = DateTime.UtcNow
+                    });
+
+                    lock (_tabFilesLock)
+                    {
+                        if (_tabFilesClosed)
+                            return;
+                        string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
+                        string temporaryFile = locationFile + ".tmp";
+                        System.IO.Directory.CreateDirectory(TabHostFiles.TabsDirectory);
+                        System.IO.File.WriteAllText(temporaryFile, locationJson);
+                        System.IO.File.Move(temporaryFile, locationFile, true);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         App.DisposeTrayIcon();
-        _tabTitleSyncTimer?.Stop();
-        try
+        _tabSyncCts?.Cancel();
+        // Under the lock, so a report already on its way can't put the files back after they are removed.
+        lock (_tabFilesLock)
         {
-            string dir = TabHostFiles.TabsDirectory;
-            string file = TabHostFiles.UsernameOf(Environment.ProcessId);
-            string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
-            string temporaryFile = locationFile + ".tmp";
-            string remoteFile = System.IO.Path.Combine(dir, $"{Environment.ProcessId}.remote.txt");
-            if (System.IO.File.Exists(file))
-                System.IO.File.Delete(file);
-            if (System.IO.File.Exists(locationFile))
-                System.IO.File.Delete(locationFile);
-            if (System.IO.File.Exists(temporaryFile))
-                System.IO.File.Delete(temporaryFile);
-            if (System.IO.File.Exists(remoteFile))
-                System.IO.File.Delete(remoteFile);
-            try { Ioc.Default.GetService<IRemoteControlService>()?.Stop(); } catch { }
+            _tabFilesClosed = true;
+            try
+            {
+                string file = TabHostFiles.UsernameOf(Environment.ProcessId);
+                string locationFile = TabHostFiles.LocationOf(Environment.ProcessId);
+                string temporaryFile = locationFile + ".tmp";
+                string remoteFile = System.IO.Path.Combine(TabHostFiles.TabsDirectory, $"{Environment.ProcessId}.remote.txt");
+                if (System.IO.File.Exists(file))
+                    System.IO.File.Delete(file);
+                if (System.IO.File.Exists(locationFile))
+                    System.IO.File.Delete(locationFile);
+                if (System.IO.File.Exists(temporaryFile))
+                    System.IO.File.Delete(temporaryFile);
+                if (System.IO.File.Exists(remoteFile))
+                    System.IO.File.Delete(remoteFile);
+            }
+            catch { }
         }
-        catch { }
+
+        try { Ioc.Default.GetService<IRemoteControlService>()?.Stop(); } catch { }
 
         _flash.FlashCall -= OnFlashCall;
         _startup.Dispose();

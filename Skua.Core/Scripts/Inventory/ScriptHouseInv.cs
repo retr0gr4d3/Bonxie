@@ -41,9 +41,13 @@ public partial class ScriptHouseInv : IScriptHouseInv
         _lazyManager = manager;
         _lazyPlayer = player;
         _lazyInventory = inventory;
+        _lookup = new(flash, ItemsPath, () => Items);
     }
 
-    [ObjectBinding("world.myAvatar.houseitems", Default = "new()")]
+    private const string ItemsPath = "world.myAvatar.houseitems";
+    private readonly ItemLookup<InventoryItem> _lookup;
+
+    [ObjectBinding(ItemsPath, Default = "new()")]
     private List<InventoryItem> _items;
 
     [ObjectBinding("world.myAvatar.objData.iHouseSlots")]
@@ -51,6 +55,15 @@ public partial class ScriptHouseInv : IScriptHouseInv
 
     [ObjectBinding("world.myAvatar.houseitems.length")]
     private int _usedSlots;
+
+    // The item lookups ask the game for the one item, not for the whole house inventory: see ItemLookup.
+    public bool Contains(string name, int quantity = 1) => _lookup.Contains(name, quantity);
+
+    public bool Contains(int id, int quantity = 1) => _lookup.Contains(id, quantity);
+
+    public InventoryItem? GetItem(string name) => _lookup.Get(name);
+
+    public InventoryItem? GetItem(int id) => _lookup.Get(id);
 
     public bool ToBank(InventoryItem item)
     {

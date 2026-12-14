@@ -163,12 +163,18 @@ public partial class ScriptBotStats : ObservableObject, IScriptBotStats, IAsyncD
 
     public void GetSpace()
     {
-        InventoryFreeSpace = Inventory.FreeSlots;
-        InventoryFilledSpace = Inventory.UsedSlots;
-        InventorySpace = Inventory.Slots;
-        BankFreeSpace = Bank.FreeSlots;
-        BankFilledSpace = Bank.UsedSlots;
-        BankSpace = Bank.Slots;
+        // Each of these is a call to the game (and FreeSlots is two), so read them once and subtract here.
+        int inventorySlots = Inventory.Slots;
+        int inventoryUsed = Inventory.UsedSlots;
+        int bankSlots = Bank.Slots;
+        int bankUsed = Bank.UsedSlots;
+
+        InventoryFreeSpace = inventorySlots - inventoryUsed;
+        InventoryFilledSpace = inventoryUsed;
+        InventorySpace = inventorySlots;
+        BankFreeSpace = bankSlots - bankUsed;
+        BankFilledSpace = bankUsed;
+        BankSpace = bankSlots;
     }
 
     /// <summary>

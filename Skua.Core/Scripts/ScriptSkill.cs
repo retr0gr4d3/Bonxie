@@ -239,14 +239,16 @@ public partial class ScriptSkill : IScriptSkill
                 Combat.StopAttacking = false;
             }
 
-            if (!Player.Alive)
+            // Read once a tick: each of these is a call to the game, and Playing would ask for Alive again.
+            bool alive = Player.Alive;
+            if (!alive)
             {
                 _provider?.OnPlayerDeath();
             }
 
             // if the player has target or bot attack without target option is on
             // then activate the skills
-            if ((Options.AttackWithoutTarget && Player is { Loaded: true, Playing: true }) || Player is { HasTarget: true, Loaded: true, Playing: true })
+            if (alive && (Options.AttackWithoutTarget || Player.HasTarget) && Player.Loaded && Player.LoggedIn)
             {
                 _Poll(token);
             }
@@ -265,7 +267,8 @@ public partial class ScriptSkill : IScriptSkill
         // if the current player has skills and the current class rank is different from the last rank
         // then update the skills since classes will enable a certain skill base on the rank
         // Also refresh if _playerSkills is null
-        if (Player.CurrentClassRank > _lastRank || _playerSkills is null)
+        int rank = Player.CurrentClassRank;
+        if (rank > _lastRank || _playerSkills is null)
         {
             // Update the player skills skills
             SkillInfo[]? playerSkills = Player.Skills;
@@ -287,7 +290,7 @@ public partial class ScriptSkill : IScriptSkill
         }
 
         // Store the last rank if the player is ranking up
-        _lastRank = Player.CurrentClassRank;
+        _lastRank = rank;
         if (token.IsCancellationRequested)
             return;
 
@@ -296,14 +299,15 @@ public partial class ScriptSkill : IScriptSkill
         if (index == -1 || skillS == -1)
             return;
 
-        switch (_provider?.ShouldUseSkill(index, CanUseSkill(skillS)))
+        bool canUse = CanUseSkill(skillS);
+        switch (_provider?.ShouldUseSkill(index, canUse))
         {
             case true:
                 if (_playerSkills is not null && skillS < _playerSkills.Length && !_playerSkills[skillS].IsOk)
                 {
                     break;
                 }
-                UseSkill(skillS);
+                UseSkill(skillS, canUse);
                 break;
 
             case null:
@@ -323,14 +327,14 @@ public partial class ScriptSkill : IScriptSkill
 
         return;
 
-        // This method will activate a skill
-        void UseSkill(int skill)
+        // This method will activate a skill. canUse is the answer the game just gave for this skill, if it was asked.
+        void UseSkill(int skill, bool? canUse = null)
         {
             switch (SkillUseMode)
             {
                 // if SkillUseMode is UseIfAvailable then use skills without waiting for cooldown
                 case SkillUseMode.UseIfAvailable:
-                    if ((Options.AttackWithoutTarget || CanUseSkill(skill)) && !Combat.StopAttacking)
+                    if ((Options.AttackWithoutTarget || (canUse ?? CanUseSkill(skill))) && !Combat.StopAttacking)
                         this.UseSkill(skill);
                     break;
 

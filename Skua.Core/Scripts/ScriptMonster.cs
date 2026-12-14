@@ -30,7 +30,19 @@ public partial class ScriptMonster : IScriptMonster
     [JsonCallBinding("availableMonsters", Default = "new()")]
     public List<Monster> _currentAvailableMonsters = new();
 
-    public List<Monster> CurrentMonsters => MapMonsters?.FindAll(m => m.Cell == Player.Cell) ?? new();
+    public List<Monster> CurrentMonsters
+    {
+        get
+        {
+            List<Monster>? monsters = MapMonsters;
+            if (monsters is null || monsters.Count == 0)
+                return new();
+
+            // Read once: Player.Cell is a call to the game, and the filter runs for every monster in the map.
+            string cell = Player.Cell;
+            return monsters.FindAll(m => m.Cell == cell);
+        }
+    }
 
     public Dictionary<string, List<Monster>> GetCellMonsters()
     {

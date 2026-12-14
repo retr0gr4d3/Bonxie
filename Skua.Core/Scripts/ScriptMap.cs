@@ -78,7 +78,8 @@ public partial class ScriptMap : IScriptMap
         }
     }
 
-    [ObjectBinding("world.strMapName", RequireNotNull = "world", Default = "string.Empty")]
+    // No RequireNotNull: it is a second call on every read, and with no world the game answers null for the path anyway.
+    [ObjectBinding("world.strMapName", Default = "string.Empty")]
     private string _name = string.Empty;
 
     [ObjectBinding("world.mapLoadInProgress", Default = "false")]
@@ -117,7 +118,19 @@ public partial class ScriptMap : IScriptMap
     private readonly Dictionary<string, PlayerInfo> _playersDictionary = new();
 
     public List<PlayerInfo> Players => _playersDictionary.Values.ToList();
-    public List<PlayerInfo> CellPlayers => Players.FindAll(p => p.Cell == Player.Cell);
+    public List<PlayerInfo> CellPlayers
+    {
+        get
+        {
+            List<PlayerInfo> players = Players;
+            if (players.Count == 0)
+                return players;
+
+            // Read once: Player.Cell is a call to the game, and the filter runs for every player in the room.
+            string cell = Player.Cell;
+            return players.FindAll(p => p.Cell == cell);
+        }
+    }
 
     public bool Loaded => !Loading
                           && Flash.IsNull("mcConnDetail.stage");

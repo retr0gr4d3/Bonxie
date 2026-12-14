@@ -204,8 +204,9 @@ public partial class ScriptPlayer : IScriptPlayer
         }
     }
 
-    [ObjectBinding("world.myAvatar.dataLeaf.intState", RequireNotNull = "world.myAvatar")]
-    private int _state;
+    // One call, with no check for the avatar first: the game answers null for a path through a missing object, and
+    // that reads as 0 here, the same as dead. Alive, InCombat and Playing all come through this.
+    public int State => Flash.GetGameObject<int?>("world.myAvatar.dataLeaf.intState") ?? 0;
 
     public bool InCombat => State == 2;
     public bool IsMember => Flash.GetGameObject<int>("world.myAvatar.objData.iUpgDays") >= 0;
