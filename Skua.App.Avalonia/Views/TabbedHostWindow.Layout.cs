@@ -53,7 +53,7 @@ public partial class TabbedHostWindow
             {
                 if (info.ChildHwnd != IntPtr.Zero)
                 {
-                    PostMessage(info.ChildHwnd, WM_SKUA_GRIDVIEW, new IntPtr(1), IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_GRIDVIEW, new IntPtr(1), IntPtr.Zero);
                 }
             }
 
@@ -88,7 +88,7 @@ public partial class TabbedHostWindow
             {
                 if (info.ChildHwnd != IntPtr.Zero)
                 {
-                    PostMessage(info.ChildHwnd, WM_SKUA_GRIDVIEW, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_GRIDVIEW, IntPtr.Zero, IntPtr.Zero);
                 }
             }
 
@@ -668,6 +668,9 @@ public partial class TabbedHostWindow
             Topmost = true;
             Topmost = false;
             Focus();
+            // X11: the keyboard may be in a tab's client, which the window manager counts as this window.
+            if (!OperatingSystem.IsWindows())
+                Controls.X11Embed.Focus(_hostHwnd);
 
             RefreshQuickLaunchAccounts();
             AccountLaunchToggle.IsChecked = true;
@@ -1187,7 +1190,7 @@ public partial class TabbedHostWindow
     {
         foreach (TabInfo info in _tabs.Values)
         {
-            if (info.ChildHwnd != IntPtr.Zero)
+            if (OperatingSystem.IsWindows() && info.ChildHwnd != IntPtr.Zero)
                 ShowWindow(info.ChildHwnd, SW_HIDE);
         }
 
@@ -1228,6 +1231,13 @@ public partial class TabbedHostWindow
     {
         if (!IsLoaded || _isClosing || WindowState == WindowState.Minimized || !IsVisible)
             return;
+
+        // X11: the clients are inside this window and move with it; they only need to hear where they now are.
+        if (!OperatingSystem.IsWindows())
+        {
+            ScheduleScreenPositionSync();
+            return;
+        }
 
         if (_isRepositioning)
             return;
@@ -1316,6 +1326,12 @@ public partial class TabbedHostWindow
     private void DoReposition()
     {
         if (!IsLoaded || _isClosing || _isDraggingWindow) return;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            LayoutEmbeddedClients();
+            return;
+        }
 
         if (_isRepositioning)
         {
@@ -1427,7 +1443,7 @@ public partial class TabbedHostWindow
                     if (activeWindows[i].IsThrottled)
                     {
                         activeWindows[i].IsThrottled = false;
-                        PostMessage(activeWindows[i].ChildHwnd, WM_SKUA_THROTTLE, new IntPtr(0), IntPtr.Zero);
+                        PostToChild(activeWindows[i], WM_SKUA_THROTTLE, new IntPtr(0), IntPtr.Zero);
                     }
                 }
                 _lastGridViewState = true;
@@ -1471,7 +1487,7 @@ public partial class TabbedHostWindow
                     if (activeInfo != null && activeInfo.IsThrottled)
                     {
                         activeInfo.IsThrottled = false;
-                        PostMessage(activeChildHwnd, WM_SKUA_THROTTLE, new IntPtr(0), IntPtr.Zero);
+                        PostToChild(activeInfo, WM_SKUA_THROTTLE, new IntPtr(0), IntPtr.Zero);
                     }
                 }
 
@@ -1485,7 +1501,7 @@ public partial class TabbedHostWindow
                     if (!info.IsThrottled)
                     {
                         info.IsThrottled = true;
-                        PostMessage(info.ChildHwnd, WM_SKUA_THROTTLE, new IntPtr(1), IntPtr.Zero);
+                        PostToChild(info, WM_SKUA_THROTTLE, new IntPtr(1), IntPtr.Zero);
                     }
 
                     // Keep inactive tabs hidden instead of moving them off-screen with an async

@@ -35,16 +35,24 @@ using System.Threading.Tasks;
 
 namespace Skua.App.Avalonia.Views;
 
-// The named pipe on which later launches hand their arguments to this host.
+// The named pipe on which later launches hand their arguments to this host, and (off Windows) its tabs their messages.
 public partial class TabbedHostWindow
 {
     #region Pipe Server
 
-    private void StartPipeServer()
+    /// <summary>
+    /// The host's pipe, one per process (shared by all its windows): new launches forwarded by a second Bonxie,
+    /// the theme and artwork of the clients, and off Windows the clients' messages.
+    /// </summary>
+    private static void StartPipeServerOnce()
     {
+        if (s_pipeServerStarted)
+            return;
+        s_pipeServerStarted = true;
+
         Task.Run(async () =>
         {
-            while (!_isClosing && !_pipeCts.Token.IsCancellationRequested)
+            while (!s_pipeCts.Token.IsCancellationRequested)
             {
                 NamedPipeServerStream? pipeServer = null;
                 try
@@ -56,12 +64,12 @@ public partial class TabbedHostWindow
                         PipeTransmissionMode.Byte,
                         PipeOptions.Asynchronous);
 
-                    using var reg = _pipeCts.Token.Register(() =>
+                    using var reg = s_pipeCts.Token.Register(() =>
                     {
                         try { pipeServer?.Dispose(); } catch { }
                     });
 
-                    await pipeServer.WaitForConnectionAsync(_pipeCts.Token);
+                    await pipeServer.WaitForConnectionAsync(s_pipeCts.Token);
 
                     using (pipeServer)
                     using (StreamReader sr = new(pipeServer))
@@ -117,8 +125,13 @@ public partial class TabbedHostWindow
                                     }
                                 });
                             }
+                            else if (TabChannel.TryParseHostLine(line, out bool relay, out int clientMsg, out nint clientW, out nint clientL))
+                            {
+                                Dispatcher.UIThread.Post(() => HandleClientMessage(relay, clientMsg, clientW, clientL));
+                            }
                             else
                             {
+                                // New tabs go to the host window used last.
                                 bool launchRequest = line.StartsWith("LAUNCH|", StringComparison.Ordinal);
                                 string requestPayload = launchRequest ? line["LAUNCH|".Length..] : line;
                                 string[]? parsedArgs = null;
@@ -132,7 +145,7 @@ public partial class TabbedHostWindow
                                 if (launchRequest)
                                 {
                                     bool queued = parsedArgs is not null
-                                        && await Dispatcher.UIThread.InvokeAsync(() => AddNewInstance(parsedArgs));
+                                        && await Dispatcher.UIThread.InvokeAsync(() => ActiveWindow?.AddNewInstance(parsedArgs) ?? false);
                                     using StreamWriter writer = new(pipeServer, System.Text.Encoding.UTF8, 1024, leaveOpen: true);
                                     await writer.WriteLineAsync(queued ? "ACK" : "NACK");
                                     await writer.FlushAsync();
@@ -140,7 +153,7 @@ public partial class TabbedHostWindow
                                 else
                                 {
                                     parsedArgs ??= ParseRawCommandLine(line);
-                                    Dispatcher.UIThread.Post(() => AddNewInstance(parsedArgs));
+                                    Dispatcher.UIThread.Post(() => ActiveWindow?.AddNewInstance(parsedArgs));
                                 }
                             }
                         }
@@ -154,7 +167,7 @@ public partial class TabbedHostWindow
                 catch
                 {
                     try { pipeServer?.Dispose(); } catch { }
-                    if (_isClosing || _pipeCts.Token.IsCancellationRequested) break;
+                    if (s_pipeCts.Token.IsCancellationRequested) break;
                     await Task.Delay(100);
                 }
             }

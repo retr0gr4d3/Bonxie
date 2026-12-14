@@ -314,9 +314,9 @@ public partial class TabbedHostWindow
         string tempFile = TabHostFiles.Jump;
         File.WriteAllLines(tempFile, new[] { mapToJoin, _lastJumpCell, string.IsNullOrWhiteSpace(destination.Pad) ? "Spawn" : destination.Pad.Trim() });
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_JUMP_MAP, IntPtr.Zero, IntPtr.Zero);
+                PostToChild(info, WM_SKUA_JUMP_MAP, IntPtr.Zero, IntPtr.Zero);
     }
 
     private async void MenuItem_JumpMapHistory_Click(object? sender, RoutedEventArgs e)
@@ -627,9 +627,10 @@ public partial class TabbedHostWindow
 
     private async void MenuItem_JumpPlayer_Click(object? sender, RoutedEventArgs e)
     {
-        SyncTabTitles();
-        List<string> players = _tabs
-            .Select(entry => GetTabLoggedInUsername(entry.Key, entry.Value, GetTabTitle(entry.Key)))
+        foreach (TabbedHostWindow window in s_windows.ToList())
+            window.SyncTabTitles();
+        List<string> players = ArmyTabs
+            .Select(info => GetTabLoggedInUsername(info.Tab, info, GetTabTitle(info.Tab)))
             .Where(username => !string.IsNullOrWhiteSpace(username))
             .Select(username => username!.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -683,9 +684,9 @@ public partial class TabbedHostWindow
         string tempFile = TabHostFiles.JumpPlayer;
         File.WriteAllText(tempFile, targetPlayer);
 
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_JUMP_PLAYER, IntPtr.Zero, IntPtr.Zero);
+                PostToChild(info, WM_SKUA_JUMP_PLAYER, IntPtr.Zero, IntPtr.Zero);
     }
 
     private string GetTabTitle(TabItem tab)
@@ -698,8 +699,8 @@ public partial class TabbedHostWindow
     // Each client joins its own house (no input needed).
     private void MenuItem_JumpHouse_Click(object? sender, RoutedEventArgs e)
     {
-        foreach (var info in _tabs.Values)
+        foreach (var info in ArmyTabs)
             if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_JUMP_HOUSE, IntPtr.Zero, IntPtr.Zero);
+                PostToChild(info, WM_SKUA_JUMP_HOUSE, IntPtr.Zero, IntPtr.Zero);
     }
 }

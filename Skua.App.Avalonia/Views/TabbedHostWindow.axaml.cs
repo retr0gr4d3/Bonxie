@@ -37,19 +37,26 @@ namespace Skua.App.Avalonia.Views;
 
 public partial class TabbedHostWindow : Window
 {
-    private static readonly DataFormat<TabItem> TabItemDataFormat = DataFormat.CreateInProcessFormat<TabItem>("skua-tab-item");
-
     #region Tab State
 
     private class TabInfo
     {
         public Process Process { get; set; } = null!;
+        /// <summary>The client's window: an HWND on Windows, an X11 window on Linux.</summary>
         public IntPtr ChildHwnd { get; set; } = IntPtr.Zero;
         public string? Username { get; set; }
         public Action<bool>? LaunchCompletion { get; set; }
         public FileStream? AccountReservation { get; set; }
         public bool IsThrottled { get; set; } = false;
         public bool IsCustomNamed { get; set; } = false;
+        /// <summary>The client's process id (what <see cref="TabChannel"/> reaches it by off Windows).</summary>
+        public int Pid { get; set; }
+        /// <summary>The tab showing this client, and the host window it is in; both change when the tab moves windows.</summary>
+        public TabItem Tab { get; set; } = null!;
+        public TabbedHostWindow Owner { get; set; } = null!;
+        public TextBlock? TitleBlock { get; set; }
+        /// <summary>Linux: shows the client's window in the tab area.</summary>
+        public Controls.EmbeddedClientHost? Host { get; set; }
     }
 
     private static FileStream? TryAcquireAccountReservation(string username)
@@ -83,7 +90,8 @@ public partial class TabbedHostWindow : Window
         }
     }
 
-    public static TabbedHostWindow? Instance { get; private set; }
+    /// <summary>The host window used last (a host process can have several, see TabbedHostWindow.MultiWindow.cs).</summary>
+    public static TabbedHostWindow? Instance => ActiveWindow;
 
     private readonly string[] _initialArgs;
     private bool _initialInstanceStarted = false;
@@ -94,7 +102,6 @@ public partial class TabbedHostWindow : Window
     private DateTime _lastGridViewToggleTime = DateTime.MinValue;
     private readonly TimeSpan _gridViewToggleCooldown = TimeSpan.FromMilliseconds(300);
     private bool _isClosing = false;
-    private readonly CancellationTokenSource _pipeCts = new();
     private bool _isGridViewEnabled = false;
     private TabItem? _lastSelectedTab;
     private enum GridLayoutMode
@@ -203,11 +210,20 @@ public partial class TabbedHostWindow : Window
     {
     }
 
-    public TabbedHostWindow(string[]? initialArgs)
+    public TabbedHostWindow(string[]? initialArgs) : this(initialArgs, startEmpty: false)
+    {
+    }
+
+    /// <param name="startEmpty">A window for a tab dragged out of another one: it opens no client of its own.</param>
+    private TabbedHostWindow(string[]? initialArgs, bool startEmpty)
     {
         _initialArgs = initialArgs ?? Array.Empty<string>();
+        _startEmpty = startEmpty;
+        if (_initialArgs.Contains("--exit-on-script-stop", StringComparer.OrdinalIgnoreCase))
+            s_exitWhenEmpty = true;
         InitializeComponent();
-        HotKeys.RegisterHotkey("OpenQuickLaunch", new CommunityToolkit.Mvvm.Input.RelayCommand(OpenQuickLaunch));
+        s_windows.Add(this);
+        InitializeMultiWindow();
         AccountQuickLaunchSearch.KeyDown += AccountQuickLaunchSearch_KeyDown;
         LoadArmyJumpSettings();
         Title = "Bonxie Beta 8";
@@ -237,11 +253,18 @@ public partial class TabbedHostWindow : Window
         var options = Ioc.Default.GetRequiredService<IScriptOption>();
         MiscOptionsMenu.DataContext = options;
         options.PropertyChanged += Options_PropertyChanged;
-        // ShowFPS reads ui.mcFPS.visible from Flash, which the host doesn't have, so the host keeps this toggle's state itself.
+        _options = options;
+        // ShowFPS reads ui.mcFPS.visible from Flash, which the host doesn't have, so the host keeps this toggle's state
+        // itself. Like the other options it is one setting for the whole army, so every host window shows the same.
+        MenuShowFps.IsChecked = s_windows.FirstOrDefault(w => w != this)?.MenuShowFps.IsChecked ?? false;
         MenuShowFps.PropertyChanged += (s, e) =>
         {
-            if (e.Property == MenuItem.IsCheckedProperty)
-                BroadcastOption(11, MenuShowFps.IsChecked);
+            if (e.Property != MenuItem.IsCheckedProperty)
+                return;
+            BroadcastOption(11, MenuShowFps.IsChecked);
+            foreach (TabbedHostWindow window in s_windows.ToList())
+                if (window != this && !window._isClosing)
+                    window.MenuShowFps.IsChecked = MenuShowFps.IsChecked;
         };
 
         Opened += TabbedHostWindow_Opened;
@@ -254,35 +277,13 @@ public partial class TabbedHostWindow : Window
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
 
-        Instance = this;
-        try
-        {
-            var remote = Ioc.Default.GetService<IRemoteControlService>();
-            if (remote != null)
-            {
-                remote.ActiveChildPidProvider = () => GetActiveChildPid();
-                remote.SelectChildPidAction = pid => SelectTabByPid(pid);
-                remote.FocusChildPidAction = pid => FocusTabByPid(pid);
-                remote.CloseChildPidAction = pid => CloseTabByPid(pid);
-                remote.LaunchAccountAction = (user, pass, srv) => LaunchAccount(user, pass, srv);
-                remote.LaunchGroupAction = group => LaunchGroup(group);
-                remote.StartAllScriptsAction = () => StartAllScripts();
-                remote.StopAllScriptsAction = () => StopAllScripts();
-                remote.LoadScriptAllAction = path => BroadcastScriptAction(path, WM_SKUA_LOAD_SCRIPT);
-                remote.HeadlessAllAction = enabled => HeadlessAll(enabled);
-                remote.ReloginAllAction = () => ReloginAll();
-                remote.BroadcastArmySchedulerAction = playlistJson => BroadcastArmyScheduler(playlistJson);
-                remote.StopArmySchedulerAction = () => StopArmyScheduler();
-                remote.TabsInfoProvider = () => GetTabsInfoList();
-            }
-        }
-        catch { }
+        InitializeProcessCallbacksOnce();
 
         StrongReferenceMessenger.Default.Register<TabbedHostWindow, LoadScriptMessage, int>(this, (int)MessageChannels.ScriptStatus, (r, m) => r.BroadcastScriptAction(m.Path, WM_SKUA_LOAD_SCRIPT));
         StrongReferenceMessenger.Default.Register<TabbedHostWindow, ScriptSchedulerViewModel.ArmySchedulerMessage>(this, (r, m) => r.OnArmySchedulerStart(m));
         StrongReferenceMessenger.Default.Register<TabbedHostWindow, ScriptSchedulerViewModel.ArmySchedulerStopMessage>(this, (r, m) => r.OnArmySchedulerStop(m));
 
-        StartPipeServer();
+        StartPipeServerOnce();
 
         TabScrollViewer.PointerWheelChanged += (s, e) =>
         {
@@ -305,9 +306,9 @@ public partial class TabbedHostWindow : Window
             }
         };
 
-        var titleSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        titleSyncTimer.Tick += (s, e) => SyncTabTitles();
-        titleSyncTimer.Start();
+        _titleSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _titleSyncTimer.Tick += (s, e) => SyncTabTitles();
+        _titleSyncTimer.Start();
 
         GridViewBorder.PointerEntered += GridViewBorder_PointerEntered;
         GridViewBorder.PointerExited += GridViewBorder_PointerExited;
@@ -432,24 +433,25 @@ public partial class TabbedHostWindow : Window
     private void TabbedHostWindow_Opened(object? sender, EventArgs e)
     {
         _hostHwnd = this.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-        if (_hostHwnd != IntPtr.Zero)
+        // Opened can come again after a hidden window is shown; the window is only hooked once.
+        if (_hostHwnd != IntPtr.Zero && !_initialInstanceStarted)
         {
-            HotKeys.HostHwnd = _hostHwnd;
-            _subclassProc = HostWindowSubclassProc;
-            SetWindowSubclass(_hostHwnd, _subclassProc, 1, IntPtr.Zero);
+            // The first window's handle stays the process's until that window closes (see HandOverProcessRoles).
+            if (HotKeys.HostHwnd == IntPtr.Zero)
+                HotKeys.HostHwnd = _hostHwnd;
+            if (OperatingSystem.IsWindows())
+            {
+                _subclassProc = HostWindowSubclassProc;
+                SetWindowSubclass(_hostHwnd, _subclassProc, 1, IntPtr.Zero);
 
-            // Clicking a tab's game window activates it, and Windows lifts it above an open host dialog.
-            _foregroundHookProc = OnForegroundChanged;
-            _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero,
-                _foregroundHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+                // Clicking a tab's game window activates it, and Windows lifts it above an open host dialog.
+                _foregroundHookProc = OnForegroundChanged;
+                _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero,
+                    _foregroundHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+            }
         }
 
         HotKeys.RegisterSkuaPid((uint)Environment.ProcessId);
-        HotKeys.GetChildHwndForPid = (pid) =>
-        {
-            var tab = _tabs.Values.FirstOrDefault(t => t.Process != null && (uint)t.Process.Id == pid);
-            return tab?.ChildHwnd ?? IntPtr.Zero;
-        };
 
         try
         {
@@ -458,6 +460,9 @@ public partial class TabbedHostWindow : Window
             {
                 void RefreshNativeTitleBar()
                 {
+                    // The theme service outlives a host window that has closed while others stay open.
+                    if (_isClosing)
+                        return;
                     if (themeService is Skua.Shared.Avalonia.Services.AvaloniaThemeService currentTheme)
                     {
                         MainTitleBar.UseAccentBackground = currentTheme.UseAccentOnMainTitleBar;
@@ -488,8 +493,6 @@ public partial class TabbedHostWindow : Window
 
         try
         {
-            Services.HotKeyService.ToggleFullscreenRequested = () => Dispatcher.UIThread.Post(() => ToggleFullScreen());
-            Services.HotKeyService.ToggleGameFullScreenRequested = () => Dispatcher.UIThread.Post(ToggleGameOnly);
             Ioc.Default.GetRequiredService<IHotKeyService>().Reload();
         }
         catch { }
@@ -499,7 +502,17 @@ public partial class TabbedHostWindow : Window
         if (!_initialInstanceStarted)
         {
             _initialInstanceStarted = true;
-            AddNewInstance(_initialArgs);
+            if (_pendingAdoption is { } adoption)
+            {
+                // A tab dragged out of another window: take it over now that this window has its handle.
+                _pendingAdoption = null;
+                ApplyRequestedPosition();
+                MoveTab(adoption, this, 0);
+            }
+            else if (!_startEmpty)
+            {
+                AddNewInstance(_initialArgs);
+            }
         }
     }
 
@@ -563,7 +576,9 @@ public partial class TabbedHostWindow : Window
                 {
                     GetWindowThreadProcessId(fg, out uint fgPid);
                     uint currentPid = (uint)Environment.ProcessId;
-                    if (fgPid == currentPid || _tabs.Values.Any(t => t.Process != null && !t.Process.HasExited && (uint)t.Process.Id == fgPid))
+                    // Another host window (or one of its tabs) taking the foreground deactivates this one.
+                    bool fgIsOtherHost = s_windows.Any(w => w != this && (w._hostHwnd == fg || w._tabs.Values.Any(t => t.Pid != 0 && (uint)t.Pid == fgPid)));
+                    if (!fgIsOtherHost && (fgPid == currentPid || _tabs.Values.Any(t => t.Process != null && !t.Process.HasExited && (uint)t.Process.Id == fgPid)))
                     {
                         return DefSubclassProc(hWnd, uMsg, (IntPtr)1, lParam);
                     }
@@ -698,8 +713,7 @@ public partial class TabbedHostWindow : Window
         }
 
         foreach (var info in _tabs.Values)
-            if (info.ChildHwnd != IntPtr.Zero)
-                PostMessage(info.ChildHwnd, WM_SKUA_GAMEONLY, new IntPtr(on ? 1 : 0), IntPtr.Zero);
+            PostToChild(info, WM_SKUA_GAMEONLY, new IntPtr(on ? 1 : 0), IntPtr.Zero);
 
         _lastX = int.MinValue;
         _lastY = int.MinValue;
@@ -719,22 +733,29 @@ public partial class TabbedHostWindow : Window
         if (HotKeys.ActiveChildHwnd == IntPtr.Zero)
             HotKeys.ActiveChildHwnd = childHwnd;
 
-        int exStyle = GetWindowLong(childHwnd, GWL_EXSTYLE);
-        exStyle |= WS_EX_TOOLWINDOW;
-        SetWindowLong(childHwnd, GWL_EXSTYLE, exStyle);
-        SetWindowLongAny(childHwnd, GWL_HWNDPARENT, _hostHwnd);
+        if (OperatingSystem.IsWindows())
+        {
+            int exStyle = GetWindowLong(childHwnd, GWL_EXSTYLE);
+            exStyle |= WS_EX_TOOLWINDOW;
+            SetWindowLong(childHwnd, GWL_EXSTYLE, exStyle);
+            SetWindowLongAny(childHwnd, GWL_HWNDPARENT, _hostHwnd);
+        }
+        else
+        {
+            AddEmbeddedClient(info);
+        }
 
         if (_gameOnly)
-            PostMessage(childHwnd, WM_SKUA_GAMEONLY, new IntPtr(1), IntPtr.Zero);
+            PostToChild(info, WM_SKUA_GAMEONLY, new IntPtr(1), IntPtr.Zero);
 
         if (_isGridViewEnabled)
         {
-            PostMessage(childHwnd, WM_SKUA_GRIDVIEW, new IntPtr(1), IntPtr.Zero);
+            PostToChild(info, WM_SKUA_GRIDVIEW, new IntPtr(1), IntPtr.Zero);
         }
 
         // The tab re-applies it after it logs in (ScriptOption), so sending it before login is enough.
         if (MenuShowFps.IsChecked)
-            PostMessage(childHwnd, WM_SKUA_SET_OPTION, new IntPtr(11), new IntPtr(1));
+            PostToChild(info, WM_SKUA_SET_OPTION, new IntPtr(11), new IntPtr(1));
 
         DoReposition();
         KeepGameWindowsBelowHostWindows();
@@ -750,28 +771,45 @@ public partial class TabbedHostWindow : Window
     /// foreground rights, otherwise leaves the modal dialog hidden behind the game and the client looks frozen.
     /// </summary>
     /// <summary>A modal dialog disables its owner, so a disabled host means one of its dialogs is open.</summary>
-    private bool IsHostModalOpen => _hostHwnd != IntPtr.Zero && !IsWindowEnabled(_hostHwnd);
+    private bool IsHostModalOpen => OperatingSystem.IsWindows() && _hostHwnd != IntPtr.Zero && !IsWindowEnabled(_hostHwnd);
+
+    private bool BelongsToOtherHostWindow(Window window)
+    {
+        for (WindowBase? current = window; current is not null; current = (current as Window)?.Owner)
+        {
+            if (current is TabbedHostWindow host)
+                return host != this;
+        }
+        return false;
+    }
 
     private void OnForegroundChanged(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint idEventThread, uint dwmsEventTime)
     {
-        if (_isClosing || hwnd == IntPtr.Zero || !IsHostModalOpen)
+        if (_isClosing || hwnd == IntPtr.Zero)
             return;
 
         GetWindowThreadProcessId(hwnd, out uint pid);
-        if (_tabs.Values.Any(t => t.Process != null && !t.Process.HasExited && (uint)t.Process.Id == pid))
+        if (!_tabs.Values.Any(t => t.Pid != 0 && (uint)t.Pid == pid))
+            return;
+
+        // A click in a tab's game activates the game's window, not this one; it still makes this the window in use.
+        MarkAsUsed();
+        if (IsHostModalOpen)
             KeepGameWindowsBelowHostWindows();
     }
 
     public void KeepGameWindowsBelowHostWindows()
     {
-        if (_hostHwnd == IntPtr.Zero
+        // The z-order of the game windows is the host's to keep on Windows only; on X11 they are inside the host window.
+        if (!OperatingSystem.IsWindows() || _hostHwnd == IntPtr.Zero
             || Application.Current?.ApplicationLifetime is not global::Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
             return;
 
         HashSet<IntPtr> hostWindows = new();
         foreach (Window window in desktop.Windows)
         {
-            if (window == this || !window.IsVisible)
+            // Another tab window and its dialogs are not this window's: its games would end up on top of that window.
+            if (window == this || !window.IsVisible || BelongsToOtherHostWindow(window))
                 continue;
             IntPtr hwnd = window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
             if (hwnd != IntPtr.Zero)
@@ -804,13 +842,22 @@ public partial class TabbedHostWindow : Window
     private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
         _isClosing = true;
+        EndTabDrag(cancelled: true);
         if (_foregroundHook != IntPtr.Zero)
         {
             UnhookWinEvent(_foregroundHook);
             _foregroundHook = IntPtr.Zero;
         }
-        App.DisposeTrayIcon();
-        try { _pipeCts.Cancel(); } catch { }
+        if (s_windows.Any(w => w != this && !w._isClosing))
+        {
+            // Other host windows stay open: one of them takes over as the app's main window.
+            HandOverProcessRoles();
+        }
+        else
+        {
+            App.DisposeTrayIcon();
+            try { s_pipeCts.Cancel(); } catch { }
+        }
 
         var tabsToClose = _tabs.Values.ToList();
         _tabs.Clear();
@@ -819,11 +866,15 @@ public partial class TabbedHostWindow : Window
         {
             try
             {
-                if (info.ChildHwnd != IntPtr.Zero)
+                TabChannel.Forget(info.Pid);
+                CompleteTabLaunch(info, false);
+                info.AccountReservation?.Dispose();
+                info.AccountReservation = null;
+                if (OperatingSystem.IsWindows() && info.ChildHwnd != IntPtr.Zero)
                     ShowWindow(info.ChildHwnd, SW_HIDE);
                 if (!info.Process.HasExited)
                 {
-                    info.Process.Kill();
+                    info.Process.Kill(entireProcessTree: !OperatingSystem.IsWindows());
                     info.Process.WaitForExit(500);
                 }
                 try { File.Delete(TabHostFiles.UsernameOf(info.Process.Id)); } catch { }
@@ -838,7 +889,12 @@ public partial class TabbedHostWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
-        Instance = null;
+        s_windows.Remove(this);
+        ReleaseWindowSubscriptions();
+        // The process ends with its last host window.
+        if (s_windows.Count > 0)
+            return;
+
         App.DisposeTrayIcon();
         try
         {

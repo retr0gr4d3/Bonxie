@@ -4,7 +4,8 @@ namespace Skua.App.Avalonia.Services;
 
 /// <summary>
 /// Window messages between the tab host (<c>TabbedHostWindow</c>) and each tab's client process (<c>MainWindow</c>).
-/// Both sides read the numbers from here; the hotkey messages (460 to 463) live in <c>HotKeys</c>.
+/// Both sides read the numbers from here; the hotkey messages (460 to 463) live in <c>HotKeys</c>, and
+/// <c>WM_SKUA_SET_HOST</c> (468) in <c>TabChannel</c>.
 /// </summary>
 internal static class TabHostMessages
 {
