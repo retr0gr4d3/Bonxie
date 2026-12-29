@@ -49,6 +49,20 @@ internal sealed class ItemLookup<T> where T : ItemBase
         return FindById(id).FirstOrDefault();
     }
 
+    /// <summary>The first item with this name that is <paramref name="preferred"/>, else the first one with this name.</summary>
+    public T? Get(string name, Predicate<T> preferred)
+    {
+        List<T> found = FindByName(name);
+        return found.Find(preferred) ?? found.FirstOrDefault();
+    }
+
+    /// <inheritdoc cref="Get(string, Predicate{T})"/>
+    public T? Get(int id, Predicate<T> preferred)
+    {
+        List<T> found = FindById(id);
+        return found.Find(preferred) ?? found.FirstOrDefault();
+    }
+
     public bool Contains(string name, int quantity)
     {
         return quantity == 0 || FindByName(name).Exists(item => IsEnough(item, quantity));

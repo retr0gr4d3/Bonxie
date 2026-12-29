@@ -23,7 +23,15 @@ internal sealed class FakeGame : IFlashUtil
 
     public string? Call(string function, params object[] args)
     {
+        // No stamp, which skua.swf answers too when it can't make one: the list is then read with getGameObject, so the
+        // tests count one call per whole read. FlashListReaderTests covers the stamps.
+        if (function == "getListIfChanged")
+            return string.Empty;
+
         Calls.Add(function);
+        if (function == "equippedItems")
+            return new JArray(((JArray)Objects["world.myAvatar.items"]).Where(item => (int?)(item as JObject)?["bEquip"] == 1)).ToString(Formatting.None);
+
         Objects.TryGetValue((string)args[0], out JToken? value);
         JArray? array = value as JArray;
         switch (function)

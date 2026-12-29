@@ -24,6 +24,8 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
     private readonly IDialogService _dialogService;
     private Stopwatch _scriptStopwatch = new();
     private System.Threading.CancellationTokenSource? _queueCts;
+    // Counts the stopped messages, on the thread that sends them.
+    private int _scriptStops;
     
     public ScriptSchedulerViewModel(IScriptManager manager, IFileDialogService fileDialog, IDiscordWebhookService discord, ISettingsService settingsService, IWindowService windowService, IDialogService dialogService) : base("Scheduler")
     {
@@ -35,7 +37,11 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
         _dialogService = dialogService;
         _scriptQueue.CollectionChanged += ScriptQueue_CollectionChanged;
 
-        StrongReferenceMessenger.Default.Register<ScriptSchedulerViewModel, ScriptStoppedMessage, int>(this, (int)MessageChannels.ScriptStatus, (r, m) => Dispatcher.UIThread.Post(r.OnScriptStopped));
+        StrongReferenceMessenger.Default.Register<ScriptSchedulerViewModel, ScriptStoppedMessage, int>(this, (int)MessageChannels.ScriptStatus, (r, m) =>
+        {
+            Interlocked.Increment(ref r._scriptStops);
+            Dispatcher.UIThread.Post(r.OnScriptStopped);
+        });
         StrongReferenceMessenger.Default.Register<ScriptSchedulerViewModel, QueueScriptMessage, int>(this, (int)MessageChannels.ScriptStatus, (r, m) => r.OnQueueScript(m));
     }
 
@@ -181,6 +187,7 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
             return;
         }
 
+        string? previousOverride = _manager.OverrideStorage;
         try
         {
             object compiled = await Task.Run(() => _manager.Compile(File.ReadAllText(item.Path))!);
@@ -197,7 +204,7 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
         }
         finally
         {
-            _manager.OverrideStorage = null;
+            _manager.OverrideStorage = previousOverride;
         }
     }
 
@@ -282,6 +289,7 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
         public string Path { get; set; } = string.Empty;
         public Guid Id { get; set; }
         public string Name { get; set; } = string.Empty;
+        public string? OptionsProfile { get; set; }
     }
 
     [RelayCommand]
@@ -299,7 +307,7 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
 
         try
         {
-            var data = ScriptQueue.Select(x => new SavedScriptItem { Path = x.Path, Id = x.Id, Name = x.Name }).ToList();
+            var data = ScriptQueue.Select(x => new SavedScriptItem { Path = x.Path, Id = x.Id, Name = x.Name, OptionsProfile = x.OptionsProfile }).ToList();
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(data, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
             _dialogService.ShowMessageBox("Playlist saved successfully.", "Save Playlist");
         }
@@ -352,7 +360,7 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
                 {
                     if (File.Exists(item.Path))
                     {
-                        var vm = new ScriptItemViewModel(item.Path) { Id = item.Id };
+                        var vm = new ScriptItemViewModel(item.Path) { Id = item.Id, OptionsProfile = item.OptionsProfile };
                         if (!string.IsNullOrEmpty(item.Name))
                             vm.Name = item.Name;
                         ScriptQueue.Add(vm);
@@ -428,7 +436,9 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
                     isSameScript = string.Equals(currentLoaded, nextScript.Path, StringComparison.OrdinalIgnoreCase);
                 }
 
-                if (isSameScript)
+                // The running script is this item only if it also runs with this item's options; a same-path item
+                // with another profile restarts with its own.
+                if (isSameScript && string.Equals(_manager.RunOverrideStorage, nextScript.Storage, StringComparison.OrdinalIgnoreCase))
                 {
                     nextScript.Status = "Running";
                     _scriptStopwatch.Restart();
@@ -450,16 +460,33 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
             
             try
             {
-                _manager.OverrideStorage = nextScript.Storage;
                 _manager.SetLoadedScript(nextScript.Path);
-                _manager.SilentConfig = true;
-                Exception? startEx;
-                try { startEx = await _manager.StartScript(); }
-                finally { _manager.SilentConfig = false; }
+                string? storage = nextScript.Storage;
+                string? previousOverride = _manager.OverrideStorage;
+                bool previousSilentConfig = _manager.SilentConfig;
+                Task<Exception?> start;
+                int stopsBefore = Volatile.Read(ref _scriptStops);
+                try
+                {
+                    // StartScript reads both before its first await, so they apply to this start only.
+                    _manager.OverrideStorage = storage;
+                    _manager.SilentConfig = true;
+                    start = _manager.StartScript();
+                }
+                finally
+                {
+                    _manager.OverrideStorage = previousOverride;
+                    _manager.SilentConfig = previousSilentConfig;
+                }
+                Exception? startEx = await start;
+
+                // A start that ends after it was announced (a stop while the script compiles) also sends the stopped
+                // message, and OnScriptStopped moves the queue on: doing it here too would skip the next script.
+                if (startEx != null && Volatile.Read(ref _scriptStops) != stopsBefore)
+                    return;
 
                 if (startEx != null)
                 {
-                    _manager.OverrideStorage = null;
                     nextScript.Status = "Failed";
                     nextScript.Duration = GetFormattedDuration();
                     var actualStartEx = startEx is System.Reflection.TargetInvocationException && startEx.InnerException != null ? startEx.InnerException : startEx;
@@ -474,7 +501,6 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
             }
             catch (Exception ex)
             {
-                _manager.OverrideStorage = null;
                 nextScript.Status = "Crashed";
                 nextScript.Duration = GetFormattedDuration();
                 var actualEx = ex is System.Reflection.TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
@@ -499,8 +525,6 @@ public partial class ScriptSchedulerViewModel : BotControlViewModelBase
 
     private void OnScriptStopped()
     {
-        _manager.OverrideStorage = null;
-
         if (!IsRunningQueue || _queueCts?.IsCancellationRequested == true) return;
 
         if (CurrentIndex < ScriptQueue.Count)

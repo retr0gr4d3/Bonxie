@@ -21,21 +21,29 @@ public class Compiler : CSharpScriptExecution
     private static readonly TimeSpan _cleanupThrottle = TimeSpan.FromMinutes(5);
     private static DateTime _lastCleanupTime = DateTime.MinValue;
     private static readonly object _cleanupLock = new();
-    private static readonly CSharpCompilationOptions _compilationOptions = new(
-        OutputKind.DynamicallyLinkedLibrary,
-        optimizationLevel: OptimizationLevel.Release,
-        concurrentBuild: true,
-        deterministic: true,
-        reportSuppressedDiagnostics: false);
-    private static readonly CSharpParseOptions _parseOptions = new(
-        LanguageVersion.Latest,
-        DocumentationMode.None);
+    private readonly HashSet<string> _referencePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _namespaceCacheLock = new();
     private string? _cachedNamespacePrefix = null;
     private int _lastNamespaceHash = 0;
 
     private static readonly ConcurrentDictionary<int, string> _compiledRegistry = new();
     private static readonly ConcurrentDictionary<string, Assembly> _loadedAssemblies = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Adds assemblies by path without opening them: they are only read if this compiler really has to compile.
+    /// A name that is not an existing file is looked up next to the .NET runtime.
+    /// </summary>
+    public void AddReferencePaths(IEnumerable<string> paths)
+    {
+        foreach (string path in paths)
+        {
+            string file = Path.GetFullPath(path);
+            if (!File.Exists(file))
+                file = Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, Path.GetFileName(path));
+            if (File.Exists(file))
+                _referencePaths.Add(file);
+        }
+    }
 
     public static bool FastVerifyAssembly(string path)
     {
@@ -193,11 +201,11 @@ public class Compiler : CSharpScriptExecution
         ClearErrors();
         string sourceWithNamespaces = PrependNamespaces(source);
 
-        SyntaxTree tree = CSharpSyntaxTree.ParseText(sourceWithNamespaces.Trim(), _parseOptions);
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(sourceWithNamespaces.Trim(), ScriptEmitter.ParseOptions);
 
         CSharpCompilation compilation = CSharpCompilation.Create(GeneratedClassName + ".cs")
-            .WithOptions(_compilationOptions)
-            .WithReferences(References)
+            .WithOptions(ScriptEmitter.CompilationOptions)
+            .WithReferences(References.Concat(ScriptEmitter.LoadReferences(_referencePaths)))
             .AddSyntaxTrees(tree);
 
         if (SaveGeneratedCode)
@@ -397,28 +405,6 @@ public class Compiler : CSharpScriptExecution
         return false;
     }
 
-    private bool CompileAssemblyToDisk(string source, string outputPath)
-    {
-        ClearErrors();
-
-        SyntaxTree tree = CSharpSyntaxTree.ParseText(source.Trim(), _parseOptions);
-
-        string fileName = Path.GetFileNameWithoutExtension(outputPath);
-        int lastDash = fileName.LastIndexOf('-');
-        string assemblyName = lastDash > 0 ? fileName[(lastDash + 1)..] : fileName;
-
-        CSharpCompilation compilation = CSharpCompilation.Create(assemblyName)
-            .WithOptions(_compilationOptions)
-            .WithReferences(References)
-            .AddSyntaxTrees(tree);
-
-        if (SaveGeneratedCode)
-            GeneratedClassCode = source;
-
-        using FileStream codeStream = new(outputPath, FileMode.Create, FileAccess.Write);
-        return Emit(compilation, codeStream);
-    }
-
     /// <summary>Writes the compiled assembly to <paramref name="codeStream"/>; on failure the errors are recorded.</summary>
     private bool Emit(CSharpCompilation compilation, Stream codeStream)
     {
@@ -440,6 +426,31 @@ public class Compiler : CSharpScriptExecution
         return Fail(sb.ToString());
     }
 
+    private bool CompileAssemblyToDisk(string source, string outputPath)
+    {
+        ClearErrors();
+
+        if (SaveGeneratedCode)
+            GeneratedClassCode = source;
+
+        // Assemblies added through the inherited AddAssemblies go along by their files, as the in-memory compile uses them.
+        HashSet<string> referencePaths = new(_referencePaths, StringComparer.OrdinalIgnoreCase);
+        foreach (PortableExecutableReference reference in References.OfType<PortableExecutableReference>())
+        {
+            if (!string.IsNullOrEmpty(reference.FilePath) && File.Exists(reference.FilePath))
+                referencePaths.Add(reference.FilePath);
+        }
+
+        CompilerWorker.Result? result = CompilerWorker.TryCompile(source, outputPath, CompileWithDebug, referencePaths);
+        string? error = result is null
+            ? ScriptEmitter.Emit(source, outputPath, CompileWithDebug, ScriptEmitter.LoadReferences(referencePaths))
+            : result.Error;
+        if (error is null)
+            return true;
+
+        return Fail(error);
+    }
+
     private static void TryRunCleanup()
     {
         lock (_cleanupLock)
@@ -458,6 +469,13 @@ public class Compiler : CSharpScriptExecution
         {
             if (!Directory.Exists(_cacheDirectory))
                 return;
+
+            // Left by a compilation that was cut short
+            foreach (string temporary in Directory.GetFiles(_cacheDirectory, "*.tmp"))
+            {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(temporary) > TimeSpan.FromHours(1))
+                    File.Delete(temporary);
+            }
 
             string[] filePaths = Directory.GetFiles(_cacheDirectory, "*.dll");
             FileInfo[] files = new FileInfo[filePaths.Length];

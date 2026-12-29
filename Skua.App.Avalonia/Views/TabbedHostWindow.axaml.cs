@@ -395,6 +395,7 @@ public partial class TabbedHostWindow : Window
 
                     foreach (var (pid, location) in locations)
                         RecordClientLocation(pid, location);
+                    ThrottleBackgroundTabs(locations.Select(entry => entry.Pid).ToHashSet());
 
                     foreach (var (tab, username) in updates)
                     {

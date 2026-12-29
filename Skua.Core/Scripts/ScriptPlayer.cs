@@ -50,7 +50,9 @@ public partial class ScriptPlayer : IScriptPlayer
     [ObjectBinding("serverIP", IsStatic = true, Default = "string.Empty")]
     private string _serverIP;
 
-    public bool Playing => LoggedIn && Alive;
+    // Logged in and alive, as before. Alive is read first: it is one Flash call and false most of the time the player
+    // is not in the game, so LoggedIn is only asked when it matters.
+    public bool Playing => Alive && LoggedIn;
 
     public bool LoggedIn
     {
@@ -91,33 +93,15 @@ public partial class ScriptPlayer : IScriptPlayer
 
             try
             {
+                // SmartFox keeps the user name after a logout or a dropped connection: only a live connection counts.
                 string? sfcUser = Flash.GetGameObject<string>("sfc.myUserName");
-                if (!string.IsNullOrWhiteSpace(sfcUser) && sfcUser != "null")
+                if (!string.IsNullOrWhiteSpace(sfcUser) && sfcUser != "null" && Flash.GetGameObject<bool>("sfc.isConnected"))
                     return true;
             }
             catch { }
 
-            try
-            {
-                string dir = Path.Combine(Path.GetTempPath(), "BonxieTabs");
-                string userFile = Path.Combine(dir, $"{Environment.ProcessId}.txt");
-                if (File.Exists(userFile))
-                {
-                    string u = File.ReadAllText(userFile).Trim();
-                    if (!string.IsNullOrWhiteSpace(u) && !u.StartsWith("User ") && !u.StartsWith("Skua "))
-                        return true;
-                }
-
-                string locFile = Path.Combine(dir, $"{Environment.ProcessId}.location.json");
-                if (File.Exists(locFile))
-                {
-                    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(locFile));
-                    if (doc.RootElement.TryGetProperty("LoggedIn", out var li) && li.GetBoolean())
-                        return true;
-                }
-            }
-            catch { }
-
+            // Only the game can tell. The account files under BonxieTabs stay behind when the connection drops, so
+            // going by them reported a disconnected player as logged in.
             return false;
         }
     }
@@ -341,10 +325,7 @@ public partial class ScriptPlayer : IScriptPlayer
     [ObjectBinding("world.myAvatar.dataLeaf.sta")]
     private PlayerStats? _stats;
 
-    // Asks for the equipped items only: the whole inventory takes most of a second to fetch in Ruffle, freezing the game meanwhile.
-    public InventoryItem? CurrentClass => Playing && Flash.Call("equippedItems") is { } equipped
-        ? Newtonsoft.Json.JsonConvert.DeserializeObject<List<InventoryItem>>(equipped)?.Find(i => i.Category == ItemCategory.Class)
-        : null;
+    public InventoryItem? CurrentClass => Playing ? Inventory.EquippedClass : null;
 
     public void Rest(bool full = false)
     {

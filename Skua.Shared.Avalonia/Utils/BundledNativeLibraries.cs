@@ -33,7 +33,11 @@ public static class BundledNativeLibraries
         try
         {
             foreach (string library in Directory.EnumerateFiles(nativeDir, "*.dll"))
-                NativeLibrary.TryLoad(library, out _);
+            {
+                // ANGLE is only used when the graphics card draws the windows.
+                if (UiRendering.UseGpu || !Path.GetFileName(library).Equals("av_libglesv2.dll", StringComparison.OrdinalIgnoreCase))
+                    NativeLibrary.TryLoad(library, out _);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

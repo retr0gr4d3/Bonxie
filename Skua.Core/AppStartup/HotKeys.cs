@@ -33,6 +33,22 @@ public class HotKeys
     public static IntPtr ActiveChildHwnd { get; set; } = IntPtr.Zero;
     public static IntPtr HostHwnd { get; set; } = IntPtr.Zero;
     public static Func<uint, IntPtr>? GetChildHwndForPid { get; set; }
+    // Set by the tab host: whether a process is one of its own tabs.
+    public static Func<uint, bool>? IsOwnTabPid { get; set; }
+
+    /// <summary>
+    /// Whether a window of this process should handle a key pressed while <paramref name="pid"/> is in front. Every
+    /// host window hooks the keyboard system-wide, and the newest hook runs first and swallows the keys it handles, so
+    /// a host only takes keys for itself and its own tabs and leaves other host windows' keys to them.
+    /// </summary>
+    public static bool IsOwnedByThisHost(uint pid)
+    {
+        if (pid == 0)
+            return false;
+        if (pid == (uint)Environment.ProcessId)
+            return true;
+        return IsOwnTabPid?.Invoke(pid) ?? IsSkuaProcess(pid);
+    }
 
     /// <summary>Host process, off Windows: the client of the tab a hotkey is for (the focused or selected tab), or 0.</summary>
     public static Func<int>? ActiveClientPid { get; set; }
@@ -362,7 +378,25 @@ public class HotKeys
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, ref COPYDATASTRUCT lParam);
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, ref COPYDATASTRUCT lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+    // These wait for the game, which answers on the window's thread: run there, they would freeze the window.
+    private static void RunInBackground(string name, Action action)
+    {
+        Task.Run(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception e)
+            {
+                System.Diagnostics.Trace.WriteLine($"Hotkey {name} failed: {e.GetType().Name}: {e.Message}");
+            }
+        });
+    }
 
     private static void ExecuteOrForward(string actionName, Action localExecute)
     {
@@ -402,7 +436,7 @@ public class HotKeys
                 cds.dwData = (IntPtr)0x484B;
                 cds.cbData = (actionName.Length + 1) * 2;
                 cds.lpData = Marshal.StringToHGlobalUni(actionName);
-                SendMessage(childHwnd, 0x004A, IntPtr.Zero, ref cds);
+                SendMessageTimeout(childHwnd, 0x004A, IntPtr.Zero, ref cds, SMTO_ABORTIFHUNG, 2000, out _);
                 Marshal.FreeHGlobal(cds.lpData);
                 return;
             }
@@ -445,10 +479,10 @@ public class HotKeys
         _hotkeyRegistry["ToggleDisableFX"] = new RelayCommand(() => ExecuteOrForward("ToggleDisableFX", () => Ioc.Default.GetRequiredService<IScriptOption>().DisableFX ^= true));
         _hotkeyRegistry["ToggleMagnetise"] = new RelayCommand(() => ExecuteOrForward("ToggleMagnetise", () => Ioc.Default.GetRequiredService<IScriptOption>().Magnetise ^= true));
         _hotkeyRegistry["ToggleInfiniteRange"] = new RelayCommand(() => ExecuteOrForward("ToggleInfiniteRange", () => Ioc.Default.GetRequiredService<IScriptOption>().InfiniteRange ^= true));
-        _hotkeyRegistry["Logout"] = new RelayCommand(() => ExecuteOrForward("Logout", () => Ioc.Default.GetRequiredService<IScriptServers>().Logout()));
+        _hotkeyRegistry["Logout"] = new RelayCommand(() => ExecuteOrForward("Logout", () => RunInBackground("Logout", () => Ioc.Default.GetRequiredService<IScriptServers>().Logout())));
         _hotkeyRegistry["StopScript"] = new RelayCommand(() => ExecuteOrForward("StopScript", () => Ioc.Default.GetRequiredService<IScriptManager>().StopScript()));
         _hotkeyRegistry["TogglePauseScript"] = new RelayCommand(() => ExecuteOrForward("TogglePauseScript", TogglePauseScriptLocal));
-        _hotkeyRegistry["JumpToHome"] = new RelayCommand(() => ExecuteOrForward("JumpToHome", () => Ioc.Default.GetRequiredService<IScriptMap>().Join("home", "Enter", "Spawn")));
+        _hotkeyRegistry["JumpToHome"] = new RelayCommand(() => ExecuteOrForward("JumpToHome", () => RunInBackground("JumpToHome", () => Ioc.Default.GetRequiredService<IScriptMap>().Join("home", "Enter", "Spawn"))));
 
         // Army Control
         _hotkeyRegistry["ArmyStartScripts"] = new RelayCommand(() => ExecuteOrForward("ArmyStartScripts", () => BroadcastArmyMessage(0x0400 + 450, 99, 1)));

@@ -218,16 +218,7 @@ public partial class TabbedHostWindow
             }
 
             Process p = new Process();
-            string exePath = Process.GetCurrentProcess().MainModule?.FileName ?? "";
-            if (exePath.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) || exePath.EndsWith("dotnet", StringComparison.OrdinalIgnoreCase))
-            {
-                p.StartInfo.FileName = exePath;
-                p.StartInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Bonxie.dll"));
-            }
-            else
-            {
-                p.StartInfo.FileName = exePath;
-            }
+            p.StartInfo = Skua.Core.ClientLauncher.CreateClientStart(is32Bit: false);
             p.StartInfo.ArgumentList.Add("--embed");
             // Windows: the window the client tells it is ready. X11: the hidden window the client waits in.
             p.StartInfo.ArgumentList.Add((OperatingSystem.IsWindows() ? _hostHwnd : ParkingWindow).ToInt64().ToString());
@@ -850,10 +841,17 @@ public partial class TabbedHostWindow
             foreach (var info in ArmyTabs)
             {
                 if (info.ChildHwnd != IntPtr.Zero)
-                    PostToChild(info, WM_SKUA_LOGIN, IntPtr.Zero, IntPtr.Zero);
+                    PostToChild(info, WM_SKUA_LOGIN, new IntPtr(1), IntPtr.Zero);
             }
         });
     }
+
+    // A queued script's options profile: null = its own queue options, "default" or a profile's storage.
+    private static string? ReadOptionsProfile(System.Text.Json.JsonElement item) =>
+        (item.TryGetProperty("OptionsProfile", out var prop) || item.TryGetProperty("optionsProfile", out prop))
+        && prop.ValueKind == System.Text.Json.JsonValueKind.String
+            ? prop.GetString()
+            : null;
 
     public void BroadcastArmyScheduler(string playlistJson)
     {
@@ -871,6 +869,7 @@ public partial class TabbedHostWindow
                         {
                             string sPath = string.Empty;
                             string sName = string.Empty;
+                            string? sProfile = null;
                             if (el.ValueKind == System.Text.Json.JsonValueKind.String)
                             {
                                 sPath = el.GetString() ?? string.Empty;
@@ -881,6 +880,7 @@ public partial class TabbedHostWindow
                                     sPath = pProp.GetString() ?? string.Empty;
                                 if (el.TryGetProperty("Name", out var nProp) || el.TryGetProperty("name", out nProp))
                                     sName = nProp.GetString() ?? string.Empty;
+                                sProfile = ReadOptionsProfile(el);
                             }
 
                             if (!string.IsNullOrWhiteSpace(sPath))
@@ -891,7 +891,8 @@ public partial class TabbedHostWindow
                                 {
                                     Path = sPath,
                                     Name = sName,
-                                    Id = Guid.NewGuid()
+                                    Id = Guid.NewGuid(),
+                                    OptionsProfile = sProfile
                                 });
                             }
                         }

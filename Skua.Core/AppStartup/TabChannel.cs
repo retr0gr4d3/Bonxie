@@ -24,7 +24,9 @@ public static class TabChannel
     private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
 
     /// <summary>
     /// Sent to a client when it moves to another host window: wParam is that window's handle. The numbers up to 467
@@ -77,13 +79,13 @@ public static class TabChannel
     }
 
     /// <summary>
-    /// Sends <paramref name="msg"/> to a client and waits for its answer, like SendMessage. Off Windows a client that
+    /// Sends <paramref name="msg"/> to a client and waits for its answer, like SendMessage. A client that
     /// doesn't answer within <paramref name="timeoutMs"/> gives 0.
     /// </summary>
     public static nint Send(IntPtr hwnd, int pid, int msg, nint wParam = 0, nint lParam = 0, int timeoutMs = 1500)
     {
         if (UsesWindowMessages)
-            return hwnd == IntPtr.Zero ? 0 : SendMessage(hwnd, (uint)msg, wParam, lParam);
+            return hwnd != IntPtr.Zero && SendMessageTimeout(hwnd, (uint)msg, wParam, lParam, SMTO_ABORTIFHUNG, (uint)timeoutMs, out IntPtr answer) != IntPtr.Zero ? answer : 0;
 
         if (pid <= 0)
             return 0;

@@ -309,6 +309,10 @@ public class FlashUtil : IFlashUtil
         return defaultValue is T typed ? typed : default!;
     }
 
+    /// <summary>The line that asks the game player for a call. JSON, so numbers have a decimal point in every language.</summary>
+    public static string ToRequest(int id, string function, params object[] args) =>
+        JsonConvert.SerializeObject(new { id, name = function, args = args.Select(ToJs) });
+
     public object Call(string function, Type type, params object[] args)
     {
         if (_lazyManager.Value.ShouldExit && Thread.CurrentThread.Name == "Script Thread")
@@ -321,7 +325,7 @@ public class FlashUtil : IFlashUtil
             try
             {
                 Stopwatch callTimer = Stopwatch.StartNew();
-                string request = JsonConvert.SerializeObject(new { id, name = function, args = args.Select(ToJs) });
+                string request = ToRequest(id, function, args);
                 lock (_sendLock)
                 {
                     if (_bridge is not { } writer)

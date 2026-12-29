@@ -1,4 +1,5 @@
 using Skua.Core.Utils;
+using Skua.Shared.Avalonia.Services;
 using System.Diagnostics;
 
 namespace Skua.Manager.Avalonia.Services;
@@ -21,6 +22,12 @@ internal sealed record ClientLaunch
     public bool RunScript { get; init; }
 
     public string? ScriptOptionsStorage { get; init; }
+
+    /// <summary>Options profile to run <see cref="ScriptPath"/> with; <see cref="ScriptOptionsStorage"/> wins over it.</summary>
+    public string? ScriptOptionsProfile { get; init; }
+
+    /// <summary>With <see cref="ScriptOptionsProfile"/>: start the script without showing its options window.</summary>
+    public bool SilentConfig { get; init; }
 
     /// <summary>Playlist to run after login.</summary>
     public string? PlaylistPath { get; init; }
@@ -52,8 +59,19 @@ internal sealed record ClientLaunch
         Option("--host-instance", HostInstanceId);
         Option("--use-theme", Theme);
         Option(RunScript ? "--run-script" : "--load-script", ScriptPath);
-        if (RunScript)
-            Option("--script-options-storage", ScriptOptionsStorage);
+        if (RunScript && !string.IsNullOrWhiteSpace(ScriptPath))
+        {
+            if (!string.IsNullOrWhiteSpace(ScriptOptionsStorage))
+            {
+                Option("--script-options-storage", ScriptOptionsStorage);
+            }
+            else if (!string.IsNullOrWhiteSpace(ScriptOptionsProfile))
+            {
+                Option(ScriptOptionProfiles.LaunchArgument, ScriptOptionsProfile);
+                if (SilentConfig)
+                    info.ArgumentList.Add("--silent-config");
+            }
+        }
         Option("--run-playlist", PlaylistPath);
         if (ExitOnScriptStop)
             info.ArgumentList.Add("--exit-on-script-stop");

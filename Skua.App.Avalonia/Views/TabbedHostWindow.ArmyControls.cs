@@ -14,6 +14,7 @@ using Skua.Core.Interfaces;
 using Skua.Core.Messaging;
 using Skua.Core.Models;
 using Skua.Core.AppStartup;
+using Skua.Core.Services;
 using Skua.App.Avalonia.Services;
 using static Skua.App.Avalonia.Services.TabHostMessages;
 using Skua.Shared.Avalonia.ViewModels;
@@ -38,7 +39,7 @@ namespace Skua.App.Avalonia.Views;
 // Commands the host broadcasts to every tab: scripts, login, jumps, options.
 public partial class TabbedHostWindow
 {
-    private void OnArmySchedulerStart(ScriptSchedulerViewModel.ArmySchedulerMessage m)
+    private async void OnArmySchedulerStart(ScriptSchedulerViewModel.ArmySchedulerMessage m)
     {
         // Every host window gets this message; the first one starts all of them.
         if (m.Handled)
@@ -48,25 +49,20 @@ public partial class TabbedHostWindow
         {
             var dialogService = Ioc.Default.GetRequiredService<IDialogService>();
 
-            int notLoggedInCount = 0;
-            foreach (var info in ArmyTabs)
-            {
-                if (info.ChildHwnd != IntPtr.Zero)
-                {
-                    IntPtr res = SendToChild(info, WM_SKUA_CHECK_LOGIN);
-                    if (res.ToInt32() == 0)
-                        notLoggedInCount++;
-                }
-            }
+            // Asked off the window thread and all at once, each with a limit: clients that stopped answering cost one
+            // limit in all, and the window stays responsive meanwhile.
+            TabInfo[] clients = ArmyTabs.Where(info => info.ChildHwnd != IntPtr.Zero).ToArray();
+            bool[] loggedIn = await Task.WhenAll(clients.Select(info => Task.Run(() => SendToChild(info, WM_SKUA_CHECK_LOGIN, timeoutMs: 2000) != IntPtr.Zero)));
+            int notLoggedInCount = loggedIn.Count(answer => !answer);
 
             if (notLoggedInCount > 0)
             {
-                dialogService.ShowMessageBox($"Cannot start Army Scheduler! {notLoggedInCount} account(s) are not logged in. Please log them in first.", "Army Scheduler Error");
+                dialogService.ShowMessageBox($"Cannot start Army Scheduler! {notLoggedInCount} account(s) are not logged in or not responding. Please log them in first.", "Army Scheduler Error");
                 return;
             }
 
             string tempFile = TabHostFiles.Playlist;
-            var data = m.Queue.Select(x => new ScriptSchedulerViewModel.SavedScriptItem { Path = x.Path, Id = x.Id, Name = x.Name }).ToList();
+            var data = m.Queue.Select(x => new ScriptSchedulerViewModel.SavedScriptItem { Path = x.Path, Id = x.Id, Name = x.Name, OptionsProfile = x.OptionsProfile }).ToList();
             System.IO.File.WriteAllText(tempFile, System.Text.Json.JsonSerializer.Serialize(data));
 
             foreach (var info in ArmyTabs)
@@ -373,6 +369,105 @@ public partial class TabbedHostWindow
                     if (info.ChildHwnd != IntPtr.Zero)
                         PostToChild(info, WM_SKUA_ACCEPT_QUEST, IntPtr.Zero, IntPtr.Zero);
             }
+        }
+    }
+
+    // Asks every client of this window (not other host windows) to write its Script log to one new folder. Each tab
+    // is numbered by its position in this window's tab strip, which names its file ("<Script>-P<n>.txt").
+    private async void MenuItem_SaveAllLogs_Click(object? sender, RoutedEventArgs e)
+    {
+        var dialogService = Ioc.Default.GetRequiredService<IDialogService>();
+
+        // Clients and their tab positions; read again after the folder picker, since tabs can move while it is open.
+        List<(TabInfo Info, int Position, Process Process)> CollectTargets()
+        {
+            List<(TabInfo Info, int Position, Process Process)> found = new();
+            int position = 0;
+            foreach (TabItem tab in InstancesTabControl.Items.OfType<TabItem>())
+            {
+                if (!_tabs.TryGetValue(tab, out TabInfo? info))
+                    continue;
+                position++;
+                if (info.ChildHwnd != IntPtr.Zero && info.Process is { } process && IsRunning(process))
+                    found.Add((info, position, process));
+            }
+            return found;
+        }
+
+        int? token = null;
+        if (MenuSaveAllLogs != null) MenuSaveAllLogs.IsEnabled = false;
+        try
+        {
+            if (CollectTargets().Count == 0)
+            {
+                dialogService.ShowMessageBox("There are no open clients in this window.", "Save All Logs");
+                return;
+            }
+
+            var folders = await StorageProvider.OpenFolderPickerAsync(new global::Avalonia.Platform.Storage.FolderPickerOpenOptions
+            {
+                Title = "Choose where to save the logs",
+                AllowMultiple = false
+            });
+            var pickedFolder = folders.FirstOrDefault();
+            if (pickedFolder is null)
+                return;
+            string? baseFolder = global::Avalonia.Platform.Storage.StorageProviderExtensions.TryGetLocalPath(pickedFolder);
+            if (string.IsNullOrWhiteSpace(baseFolder))
+                return;
+
+            var clients = CollectTargets();
+            if (clients.Count == 0)
+            {
+                dialogService.ShowMessageBox("There are no open clients in this window.", "Save All Logs");
+                return;
+            }
+
+            string exportFolder = ScriptLogExport.CreateExportFolder(baseFolder);
+            token = ScriptLogExport.CreateRequest(exportFolder);
+
+            List<ScriptLogExport.Target> targets = new();
+            foreach (var (client, position, process) in clients)
+            {
+                // A client whose window is gone can't answer, so it isn't waited for.
+                bool asked = PostToChild(client, WM_SKUA_SAVE_LOGS, new IntPtr(position), new IntPtr(token.Value));
+                targets.Add(new ScriptLogExport.Target(position, () => asked && IsRunning(process)));
+            }
+
+            ScriptLogExport.Result export = await ScriptLogExport.WaitAsync(exportFolder, targets, TimeSpan.FromSeconds(10));
+            // Before the message box, which stays open until the user answers: no client may start a log after this.
+            ScriptLogExport.DeleteRequest(token.Value);
+            token = null;
+
+            string message = export.IsComplete
+                ? $"Saved the Script logs of {export.Saved} client(s) to:\r\n{exportFolder}"
+                : $"Saved {export.Saved} of {export.Total} Script logs to:\r\n{exportFolder}\r\n\r\nThe other clients were closed, failed to save or did not answer in time.";
+            DialogResult result = dialogService.ShowMessageBox(message, "Save All Logs", "Open Folder", "OK");
+            if (result.Text == "Open Folder")
+                Process.Start(new ProcessStartInfo { FileName = exportFolder, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            dialogService.ShowMessageBox($"Could not save the logs:\r\n{ex.Message}", "Save All Logs");
+        }
+        finally
+        {
+            if (token is not null)
+                ScriptLogExport.DeleteRequest(token.Value);
+            if (MenuSaveAllLogs != null) MenuSaveAllLogs.IsEnabled = true;
+        }
+    }
+
+    // A tab closed meanwhile disposes its Process, whose HasExited then throws.
+    private static bool IsRunning(Process process)
+    {
+        try
+        {
+            return !process.HasExited;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
         }
     }
 }

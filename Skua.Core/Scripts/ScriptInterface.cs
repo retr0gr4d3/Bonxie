@@ -9,6 +9,7 @@ using Skua.Core.Models.Items;
 using Skua.Core.Threading;
 using Skua.Core.Utils;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace Skua.Core.Scripts;
 
@@ -20,6 +21,8 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
     private GameApiThreadSafeWrapper? _apiWrapper;
     private const int _timerDelay = 20;
     private const int _inGameCheckDelay = 100;
+    // Loading screens take seconds, and each check is calls to the game.
+    private const int _connDetailDelay = 500;
     private readonly TimeLimiter _limit = new();
     private readonly ILogService _logger;
     private readonly IDialogService _dialogService;
@@ -325,7 +328,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                     }
                 });
 
-                _limit.LimitedRun("connDetail", 100, () => (lastConnChange, lastConnDetail) = CheckStuckonLoading(lastConnChange, lastConnDetail));
+                _limit.LimitedRun("connDetail", _connDetailDelay, () => (lastConnChange, lastConnDetail) = CheckStuckonLoading(lastConnChange, lastConnDetail));
 
                 if (Manager.ScriptRunning)
                     RunScriptHandlers();
@@ -414,17 +417,12 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
         }
     }
 
-    // Asks for the equipped items only: the whole inventory takes most of a second to fetch, freezing the game
-    // meanwhile. Not Player.CurrentClass: that is null while the player is dead, which would reset the class metrics.
+    // Not Player.CurrentClass: that is null while the player is dead, which would reset the class metrics.
     private int EquippedClassId()
     {
         try
         {
-            string? equipped = Flash.Call("equippedItems");
-            if (string.IsNullOrEmpty(equipped))
-                return 0;
-
-            return JsonConvert.DeserializeObject<List<InventoryItem>>(equipped)?.Find(item => item is { Category: ItemCategory.Class })?.ID ?? 0;
+            return Inventory.EquippedClass?.ID ?? 0;
         }
         catch
         {
@@ -447,16 +445,14 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
     // default-value overload: it turns a saved false into the default. Unsaved, the model default is true.
     private bool WatchdogEnabled => _settingsService.Get<bool>("ReloginWatchdog");
 
+    // Called only while the player is alive in a loaded world (the timer's state read of this pass).
     private void CheckOptions()
     {
         if (Options.LagKiller)
             Flash.Call("killLag", true);
 
-        if (!Player.Playing)
-            return;
-
         if (Options.Magnetise)
-            Flash.Call("magnetise");
+            Flash.Call("magnetize");
         if (Options.InfiniteRange)
             Flash.Call("infiniteRange");
         if (Options.AggroMonsters)
@@ -531,19 +527,25 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
     /// </summary>
     private void RunScriptHandlers()
     {
-        if (Handlers.CurrentHandlers.ToList().Count == 0)
+        // One copy per tick (it was copied twice), and the limiter key is built once per handler, not every 20 ms.
+        List<IHandler> handlers = [.. Handlers.CurrentHandlers];
+        if (handlers.Count == 0)
             return;
-        List<IHandler> rem = [];
-        foreach (IHandler handler in Handlers.CurrentHandlers.ToList())
+        List<IHandler>? rem = null;
+        foreach (IHandler handler in handlers)
         {
-            _limit.LimitedRun("handler_" + handler.Name, handler.Ticks * _timerDelay, () =>
+            string key = _handlerKeys.GetValue(handler, h => new StrongBox<string>("handler_" + h.Name)).Value!;
+            _limit.LimitedRun(key, handler.Ticks * _timerDelay, () =>
             {
                 if (!handler.Function(this))
-                    rem.Add(handler);
+                    (rem ??= []).Add(handler);
             });
         }
-        Handlers.Remove(rem);
+        if (rem is not null)
+            Handlers.Remove(rem);
     }
+
+    private readonly ConditionalWeakTable<IHandler, StrongBox<string>> _handlerKeys = new();
 
     private void HandleFlashCall(string name, object[]? args)
     {
@@ -648,6 +650,10 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                                 Messenger.Send<RunToAreaMessage, int>(new(zone), (int)MessageChannels.GameEvents);
                             break;
 
+                        case "loadInventoryBig":
+                            _packetUsername = null;
+                            break;
+
                         case "moveToArea":
                             Stats.GetSpace();
                             Messenger.Send<MapChangedMessage, int>(new(Convert.ToString(data.strMapName)), (int)MessageChannels.GameEvents);
@@ -744,7 +750,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
 
                         case "getDrop":
                             bool toBank = Convert.ToBoolean(data.bBank);
-                            Messenger.Send<DropPickupResultMessage, int>(new(Convert.ToInt32(data.ItemID), data.bSuccess == 1), (int)MessageChannels.GameEvents);
+                            Messenger.Send<DropPickupResultMessage, int>(new(Convert.ToInt32(data.ItemID), data.bSuccess == 1) { Quantity = data.bSuccess == 1 ? Convert.ToInt32(data.iQty) : 0 }, (int)MessageChannels.GameEvents);
                             if (data.bSuccess == 1)
                             {
                                 int pickedUpQuantity = Convert.ToInt32(data.iQty);
@@ -1007,7 +1013,7 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
                 bool relogged = await Servers.EnsureRelogin(reloginCts.Token);
                 reloginCts.Token.ThrowIfCancellationRequested();
                 if (startScript && relogged)
-                    await Ioc.Default.GetService<IScriptManager>()!.StartScript();
+                    await Ioc.Default.GetService<IScriptManager>()!.StartScriptWithLastOptions();
                 else if (startScript && !relogged)
                     Log("Skipping script restart because re-login did not succeed.");
                 Log($"Re-login was {(relogged ? "successful" : "cancelled or unsuccessful")}.");

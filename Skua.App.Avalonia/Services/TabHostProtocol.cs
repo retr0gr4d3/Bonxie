@@ -35,6 +35,7 @@ internal static class TabHostMessages
     public const int WM_SKUA_JUMP_HOUSE = WM_USER + 464;
     public const int WM_SKUA_CHANGE_SERVER = WM_USER + 465;
     public const int WM_SKUA_GAMEONLY = WM_USER + 467;
+    public const int WM_SKUA_SAVE_LOGS = WM_USER + 469;
 }
 
 /// <summary>

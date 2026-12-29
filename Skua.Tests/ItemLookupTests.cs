@@ -26,11 +26,14 @@ public class ItemLookupTests
 
     private static Lazy<TService> None<TService>() => new(() => throw new InvalidOperationException($"{typeof(TService).Name} is not part of a lookup."));
 
+    // Asked only to tell an empty list from a failed read.
+    private static Lazy<IScriptPlayer> LoggedOut() => new(() => Stub.Of<IScriptPlayer>());
+
     private static ScriptInventory Inventory(FakeGame game) =>
-        new(new Lazy<IFlashUtil>(game), None<IScriptSend>(), None<IScriptOption>(), None<IScriptWait>(), None<IScriptMap>(), None<IScriptManager>(), None<IScriptPlayer>());
+        new(new Lazy<IFlashUtil>(game), None<IScriptSend>(), None<IScriptOption>(), None<IScriptWait>(), None<IScriptMap>(), None<IScriptManager>(), LoggedOut(), Stub.Of<ILogService>());
 
     private static ScriptBank Bank(FakeGame game, bool loaded = true) =>
-        new(new Lazy<IFlashUtil>(game), None<IScriptSend>(), None<IScriptMap>(), None<IScriptWait>(), None<IScriptInventory>(), None<IScriptOption>(), None<IScriptManager>(), None<IScriptPlayer>()) { Loaded = loaded };
+        new(new Lazy<IFlashUtil>(game), None<IScriptSend>(), None<IScriptMap>(), None<IScriptWait>(), None<IScriptInventory>(), None<IScriptOption>(), None<IScriptManager>(), LoggedOut(), Stub.Of<ILogService>(), None<IScriptHouseInv>()) { Loaded = loaded };
 
     private static ScriptHouseInv House(FakeGame game) =>
         new(new Lazy<IFlashUtil>(game), None<IScriptSend>(), None<IScriptOption>(), None<IScriptWait>(), None<IScriptMap>(), None<IScriptManager>(), None<IScriptPlayer>(), None<IScriptInventory>());
@@ -324,7 +327,22 @@ public class ItemLookupTests
         Assert.Null(bank.GetItem(1));
 
         // Not tried the short way: asked to look through an array it does not have, the game writes to its log.
-        Assert.Equal(new[] { "getGameObject", "getGameObject" }, game.Calls);
+        Assert.Equal(0, game.Count("selectArrayObjects"));
+        // The items and, as there are none, their count, which tells an empty bank from a failed read.
+        Assert.Equal(4, game.Count("getGameObject"));
+        Assert.Equal(4, game.Calls.Count);
+    }
+
+    [Fact]
+    public void A_class_that_shares_its_name_is_the_one_asked_about()
+    {
+        JArray items = Items();
+        items.Insert(0, Item(20, "Legion Revenant", 1));
+        FakeGame game = new() { Objects = { [InventoryPath] = items } };
+
+        Assert.True(Inventory(game).IsEquipped("Legion Revenant"));
+        Assert.False(Inventory(game).IsEquipped(20));
+        Assert.Equal(0, game.Count("getGameObject"));
     }
 
     [Theory]

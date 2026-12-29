@@ -122,6 +122,7 @@ public partial class TabbedHostWindow
         s_processCallbacksInitialized = true;
 
         HotKeys.GetChildHwndForPid = pid => FindTabByPid((int)pid)?.ChildHwnd ?? IntPtr.Zero;
+        HotKeys.IsOwnTabPid = pid => FindTabByPid((int)pid) is not null;
         HotKeys.RegisterHotkey("OpenQuickLaunch", new CommunityToolkit.Mvvm.Input.RelayCommand(
             () => Dispatcher.UIThread.Post(() => ActiveWindow?.OpenQuickLaunch())));
         Services.HotKeyService.ToggleFullscreenRequested = () => Dispatcher.UIThread.Post(() => ActiveWindow?.ToggleFullScreen());
@@ -269,9 +270,9 @@ public partial class TabbedHostWindow
         return true;
     }
 
-    /// <summary>Sends a WM_SKUA_* message to a tab's client and waits for its answer.</summary>
-    private static IntPtr SendToChild(TabInfo info, int msg, IntPtr wParam = default, IntPtr lParam = default)
-        => info.ChildHwnd == IntPtr.Zero ? IntPtr.Zero : TabChannel.Send(info.ChildHwnd, info.Pid, msg, wParam, lParam);
+    /// <summary>Sends a WM_SKUA_* message to a tab's client and waits for its answer; 0 when it doesn't answer in time.</summary>
+    private static IntPtr SendToChild(TabInfo info, int msg, IntPtr wParam = default, IntPtr lParam = default, int timeoutMs = 1500)
+        => info.ChildHwnd == IntPtr.Zero ? IntPtr.Zero : TabChannel.Send(info.ChildHwnd, info.Pid, msg, wParam, lParam, timeoutMs);
 
     /// <summary>Posts a WM_SKUA_* message to every account's client, in every window. Safe from any thread.</summary>
     private static void PostToArmy(int msg, IntPtr wParam = default, IntPtr lParam = default)
@@ -393,16 +394,7 @@ public partial class TabbedHostWindow
 
             bool shown = _isGridViewEnabled || info.Tab == selectedTab;
             info.Host.IsVisible = shown;
-            if (shown && info.IsThrottled)
-            {
-                info.IsThrottled = false;
-                PostToChild(info, WM_SKUA_THROTTLE, new IntPtr(0), IntPtr.Zero);
-            }
-            else if (!shown && !info.IsThrottled)
-            {
-                info.IsThrottled = true;
-                PostToChild(info, WM_SKUA_THROTTLE, new IntPtr(1), IntPtr.Zero);
-            }
+            SetThrottled(info, !shown);
         }
 
         _clientPanel.IsGrid = _isGridViewEnabled;

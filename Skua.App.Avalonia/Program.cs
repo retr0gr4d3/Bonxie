@@ -39,7 +39,21 @@ internal static class Program
         }
 
         InitializeAssemblyResolvers();
+        if (args is [CompilerWorkerArgument])
+        {
+            RunCompilerWorker();
+            return;
+        }
         RunApp(args);
+    }
+
+    // Repeated here because reading it from Skua.Core would need the resolvers before they are set.
+    private const string CompilerWorkerArgument = "--compile-worker";
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunCompilerWorker()
+    {
+        Skua.Core.CompilerWorker.RunServer(Console.OpenStandardInput(), Console.OpenStandardOutput());
     }
 
     private static void LogEmbeddedProcessEvent(string eventName)
@@ -163,6 +177,7 @@ internal static class Program
         try
         {
             ClientFileSources.EnsureInitialized();
+            Skua.Core.CompilerWorker.ExecutablePath = Skua.Core.ClientLauncher.CompilerExecutable;
             VelopackApp.Build().Run();
             if (Skua.Shared.Avalonia.Utils.AppShortcutHelper.IsInstalled())
             {
@@ -170,6 +185,7 @@ internal static class Program
             }
             Environment.CurrentDirectory = AppContext.BaseDirectory;
             Skua.Shared.Avalonia.Utils.BundledNativeLibraries.Load();
+            Skua.Core.Utils.MemoryUtils.KeepReleasingUnusedPages();
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         catch (Exception ex)
@@ -187,7 +203,9 @@ internal static class Program
             ? builder.UseX11()
                 .With(new X11PlatformOptions
                 {
-                    RenderingMode = new[] { X11RenderingMode.Egl, X11RenderingMode.Glx, X11RenderingMode.Software },
+                    RenderingMode = Skua.Shared.Avalonia.Utils.UiRendering.UseGpu
+                        ? [X11RenderingMode.Egl, X11RenderingMode.Glx, X11RenderingMode.Software]
+                        : [X11RenderingMode.Software],
                     EnableIme = false
                 })
                 .UseSkia()
@@ -196,8 +214,12 @@ internal static class Program
         builder = builder
             .With(new Win32PlatformOptions
             {
-                RenderingMode = new[] { Win32RenderingMode.AngleEgl, Win32RenderingMode.Software },
-                CompositionMode = new[] { Win32CompositionMode.WinUIComposition, Win32CompositionMode.RedirectionSurface }
+                RenderingMode = Skua.Shared.Avalonia.Utils.UiRendering.UseGpu
+                    ? [Win32RenderingMode.AngleEgl, Win32RenderingMode.Software]
+                    : [Win32RenderingMode.Software],
+                CompositionMode = Skua.Shared.Avalonia.Utils.UiRendering.UseGpu
+                    ? [Win32CompositionMode.WinUIComposition, Win32CompositionMode.RedirectionSurface]
+                    : [Win32CompositionMode.RedirectionSurface]
             });
 #if DEBUG
         builder = builder.WithDeveloperTools();

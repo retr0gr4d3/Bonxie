@@ -248,7 +248,7 @@ public partial class ScriptSkill : IScriptSkill
 
             // if the player has target or bot attack without target option is on
             // then activate the skills
-            if (alive && (Options.AttackWithoutTarget || Player.HasTarget) && Player.Loaded && Player.LoggedIn)
+            if (alive && (Options.AttackWithoutTarget || Player.HasTarget) && Player.LoggedIn && IsLoadedCached())
             {
                 _Poll(token);
             }
@@ -260,6 +260,20 @@ public partial class ScriptSkill : IScriptSkill
             if (!token.IsCancellationRequested)
                 await Task.Delay(SkillInterval, token);
         }
+    }
+
+    private long _loadedUntil;
+
+    // Player.Loaded is three Flash calls and stays true while farming: once true, it is trusted for 300 ms.
+    private bool IsLoadedCached()
+    {
+        long now = Environment.TickCount64;
+        if (now < _loadedUntil)
+            return true;
+        if (!Player.Loaded)
+            return false;
+        _loadedUntil = now + 300;
+        return true;
     }
 
     private void _Poll(CancellationToken token)
