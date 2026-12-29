@@ -143,9 +143,9 @@ public interface IScriptOption : INotifyPropertyChanged
     bool InfiniteRange { get; set; }
 
     /// <summary>
-    /// Disables drawing the world to (somewhat) reduce lag and CPU usage.
+    /// Does nothing. Lag Killer was removed; this stays so scripts that set or read it still compile and run.
     /// </summary>
-    /// <remarks>It is much more effective to minimize the game to reduce CPU usage than to enable this option. For the lowest CPU usage, try both.</remarks>
+    /// <remarks>It gives back the value last set, so a script that checks its own change is not surprised.</remarks>
     bool LagKiller { get; set; }
 
     /// <summary>

@@ -150,12 +150,8 @@ public class World {
         }
     }
 
+    // Lag Killer was removed. The callback stays, doing nothing, for scripts that call it directly.
     public static function killLag(enable:Boolean):void {
-        Main.instance.game.world.visible = !enable;
-        
-        if (Main.instance.customBGLagKiller) {
-            Main.instance.customBGLagKiller.visible = enable;
-        }
     }
 }
 }

@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.DependencyInjection;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
+using Skua.Core.AppStartup;
 using Skua.Core.Interfaces;
 using Skua.Core.Messaging;
 using Skua.Core.Models;
@@ -20,7 +21,11 @@ public partial class LauncherViewModel : BotControlViewModelBase, IDisposable
 {
     private readonly ISettingsService _settingsService;
     private readonly IDispatcherService _dispatcherService;
+    /// <summary>The Bonxie processes this manager started: tab windows, and what is closed with the manager.</summary>
     public RangedObservableCollection<ProcessInfo> SkuaProcesses { get; } = new();
+
+    /// <summary>What the launcher lists: one entry per client, also those opened with + or Quick Launch in a tab window.</summary>
+    public RangedObservableCollection<ProcessInfo> RunningInstances { get; } = new();
     private Timer _timer;
     private bool _disposed;
 
@@ -122,6 +127,73 @@ public partial class LauncherViewModel : BotControlViewModelBase, IDisposable
         });
     }
 
+    /// <summary>Closes everything the launcher lists, with the tab windows the listed clients are in.</summary>
+    public async Task KillAllInstances()
+    {
+        List<ProcessInfo> listed = RunningInstances.ToList();
+        HashSet<int> hosts = TabClients.GetRunning().Select(client => client.HostProcessId).ToHashSet();
+        await KillAllSkuaProcesses();
+
+        // The windows first: their clients end with them.
+        List<Process> remaining = [];
+        foreach (int id in hosts)
+        {
+            try { remaining.Add(Process.GetProcessById(id)); }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { }
+        }
+        await CloseAll(remaining);
+        await CloseAll(listed.Where(info => !info.HasExited).Select(info => info.Process));
+        RefreshInstances();
+    }
+
+    private static Task CloseAll(IEnumerable<Process> processes) => Task.WhenAll(processes.Select(process => Task.Run(async () =>
+    {
+        try { await ProcessCloser.CloseAsync(process, ProcessCloser.DefaultTimeout); }
+        catch (Exception ex) { Trace.WriteLine($"Failed to stop a process: {ex.Message}"); }
+    })));
+
+    /// <summary>
+    /// The entries for <paramref name="tracked"/> and <paramref name="clients"/>: a tab window counts as its clients,
+    /// and as itself only while it has none.
+    /// </summary>
+    public static List<(int ProcessId, string Name)> ListInstances(IEnumerable<(int ProcessId, string Name)> tracked, IReadOnlyCollection<TabClient> clients)
+    {
+        HashSet<int> hosts = clients.Select(client => client.HostProcessId).ToHashSet();
+        return tracked.Where(entry => !hosts.Contains(entry.ProcessId))
+            .Concat(clients.Select(client => (client.ProcessId, client.Username ?? $"Bonxie #{client.ProcessId}")))
+            .DistinctBy(entry => entry.Item1)
+            .ToList();
+    }
+
+    private void RefreshInstances()
+    {
+        List<TabClient> clients = TabClients.GetRunning();
+        _dispatcherService.Invoke(() =>
+        {
+            if (_disposed)
+                return;
+            List<(int ProcessId, string Name)> wanted = ListInstances(
+                SkuaProcesses.Where(info => !info.HasExited).Select(info => (info.ProcessId, info.AccountName)), clients);
+
+            foreach (ProcessInfo gone in RunningInstances.Where(info => info.HasExited || !wanted.Any(entry => entry.ProcessId == info.ProcessId)).ToList())
+                RunningInstances.Remove(gone);
+            foreach ((int processId, string name) in wanted)
+            {
+                if (RunningInstances.FirstOrDefault(info => info.ProcessId == processId) is { } shown)
+                {
+                    shown.AccountName = name;
+                    continue;
+                }
+                try
+                {
+                    Process process = SkuaProcesses.FirstOrDefault(info => info.ProcessId == processId)?.Process ?? Process.GetProcessById(processId);
+                    RunningInstances.Add(new ProcessInfo(process, name));
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { }
+            }
+        });
+    }
+
     private void RemoveStoppedCurrentProcess(object source, System.Timers.ElapsedEventArgs e)
     {
         foreach (ProcessInfo? procInfo in SkuaProcesses.ToList())
@@ -131,6 +203,7 @@ public partial class LauncherViewModel : BotControlViewModelBase, IDisposable
                 _dispatcherService.Invoke(() => SkuaProcesses.Remove(procInfo));
             }
         }
+        RefreshInstances();
     }
 
     [RelayCommand]
@@ -151,7 +224,12 @@ public partial class LauncherViewModel : BotControlViewModelBase, IDisposable
             try
             {
                 await ProcessCloser.CloseAsync(procInfo.Process, ProcessCloser.DefaultTimeout);
-                _dispatcherService.Invoke(() => SkuaProcesses.Remove(procInfo));
+                _dispatcherService.Invoke(() =>
+                {
+                    if (SkuaProcesses.FirstOrDefault(info => info.Process == procInfo.Process) is { } tracked)
+                        SkuaProcesses.Remove(tracked);
+                    RunningInstances.Remove(procInfo);
+                });
             }
             catch (Exception ex)
             {

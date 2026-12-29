@@ -168,7 +168,12 @@ public partial class App : Application
         }
         Skua.Core.AppStartup.TabChannel.HostPipeName = HostPipeName;
         if (hasEmbedFlag)
+        {
             Environment.SetEnvironmentVariable("BONXIE_EMBED", "1");
+            // Lets the manager list this tab, also before an account is logged in on it.
+            try { Skua.Core.AppStartup.TabClients.Register(hostPid); }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"Could not register this tab's client: {ex.Message}"); }
+        }
 
         _parentHostProcessId = hasEmbedFlag ? hostPid : 0;
         Skua.Core.AppStartup.HotKeys.ParentHostProcessId = _parentHostProcessId;

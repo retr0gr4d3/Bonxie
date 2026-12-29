@@ -46,7 +46,32 @@ public partial class TabbedHostWindow : Window
         public IntPtr ChildHwnd { get; set; } = IntPtr.Zero;
         public string? Username { get; set; }
         public Action<bool>? LaunchCompletion { get; set; }
-        public FileStream? AccountReservation { get; set; }
+        public FileStream? AccountReservation { get; private set; }
+        /// <summary>The account <see cref="AccountReservation"/> is for.</summary>
+        public string? ReservedAccount { get; private set; }
+        /// <summary>A launch for <see cref="Username"/> that was reported as failed while its tab stayed open.</summary>
+        public bool LaunchFailed { get; set; }
+
+        /// <summary>
+        /// Reserves <paramref name="username"/> for this tab and gives up the account it had before: after a login with
+        /// another account the first one is free again. False when another tab or window has the account.
+        /// </summary>
+        public bool Reserve(string username)
+        {
+            if (AccountReservation is not null && string.Equals(ReservedAccount, username, StringComparison.OrdinalIgnoreCase))
+                return true;
+            ReleaseReservation();
+            AccountReservation = TryAcquireAccountReservation(username);
+            ReservedAccount = AccountReservation is null ? null : username;
+            return AccountReservation is not null;
+        }
+
+        public void ReleaseReservation()
+        {
+            AccountReservation?.Dispose();
+            AccountReservation = null;
+            ReservedAccount = null;
+        }
         public bool IsThrottled { get; set; } = false;
         public bool IsCustomNamed { get; set; } = false;
         /// <summary>The client's process id (what <see cref="TabChannel"/> reaches it by off Windows).</summary>
@@ -226,7 +251,7 @@ public partial class TabbedHostWindow : Window
         InitializeMultiWindow();
         AccountQuickLaunchSearch.KeyDown += AccountQuickLaunchSearch_KeyDown;
         LoadArmyJumpSettings();
-        Title = "Bonxie Beta 8";
+        Title = AppTitle.Name;
         MainTitleBar.TitleText = Title;
 
         try
@@ -307,13 +332,31 @@ public partial class TabbedHostWindow : Window
         };
 
         _titleSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        _titleSyncTimer.Tick += (s, e) => SyncTabTitles();
+        _titleSyncTimer.Tick += (s, e) => { SyncTabTitles(); UpdateWindowTitle(); };
         _titleSyncTimer.Start();
 
         GridViewBorder.PointerEntered += GridViewBorder_PointerEntered;
         GridViewBorder.PointerExited += GridViewBorder_PointerExited;
         GlobeBorder.PointerEntered += GlobeBorder_PointerEntered;
         GlobeBorder.PointerExited += GlobeBorder_PointerExited;
+    }
+
+    /// <summary>Shows the account of the selected tab in the title bar, if that option is on.</summary>
+    private void UpdateWindowTitle()
+    {
+        if (_isClosing)
+            return;
+
+        // The grid shows every tab and selects none.
+        string? username = !_isGridViewEnabled && InstancesTabControl.SelectedItem is TabItem tab && _tabs.TryGetValue(tab, out TabInfo? info)
+            ? GetProcessLoggedInUsername(info)
+            : null;
+        bool showUsername = AppTitle.ShowsUsername(Ioc.Default.GetRequiredService<ISettingsService>()) && _options?.StreamerMode != true;
+        string title = AppTitle.For(username, showUsername);
+        if (title == Title)
+            return;
+        Title = title;
+        MainTitleBar.TitleText = title;
     }
 
     private void SyncTabTitles()
@@ -384,9 +427,7 @@ public partial class TabbedHostWindow : Window
                     foreach (int pid in loggedOutPids)
                     {
                         TabInfo? tabInfo = _tabs.Values.FirstOrDefault(info => info.Process?.Id == pid);
-                        tabInfo?.AccountReservation?.Dispose();
-                        if (tabInfo is not null)
-                            tabInfo.AccountReservation = null;
+                        tabInfo?.ReleaseReservation();
 
                         updates.RemoveAll(update =>
                             _tabs.TryGetValue(update.Tab, out TabInfo? updateInfo)
@@ -407,8 +448,8 @@ public partial class TabbedHostWindow : Window
 
                             // Keep the actual logged-in identity even when the tab has a custom display name.
                             tInfo.Username = username;
-                            if (tInfo.AccountReservation is null)
-                                tInfo.AccountReservation = TryAcquireAccountReservation(username);
+                            tInfo.LaunchFailed = false;
+                            tInfo.Reserve(username);
                             if (tInfo.IsCustomNamed)
                                 continue;
                         }
@@ -869,8 +910,7 @@ public partial class TabbedHostWindow : Window
             {
                 TabChannel.Forget(info.Pid);
                 CompleteTabLaunch(info, false);
-                info.AccountReservation?.Dispose();
-                info.AccountReservation = null;
+                info.ReleaseReservation();
                 if (OperatingSystem.IsWindows() && info.ChildHwnd != IntPtr.Zero)
                     ShowWindow(info.ChildHwnd, SW_HIDE);
                 if (!info.Process.HasExited)

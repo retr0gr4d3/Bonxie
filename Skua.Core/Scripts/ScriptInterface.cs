@@ -448,9 +448,6 @@ public class ScriptInterface : IScriptInterface, IScriptInterfaceManager, IDispo
     // Called only while the player is alive in a loaded world (the timer's state read of this pass).
     private void CheckOptions()
     {
-        if (Options.LagKiller)
-            Flash.Call("killLag", true);
-
         if (Options.Magnetise)
             Flash.Call("magnetize");
         if (Options.InfiniteRange)

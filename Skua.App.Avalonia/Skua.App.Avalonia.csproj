@@ -86,15 +86,14 @@
       To try a local build of the player instead, pass -p:SkuaPlayerLocal=<folder with Mugetsu.exe or Mugetsu>.
     -->
     <PropertyGroup>
-        <!-- Files named as the skua-mugetsu "Build Mugetsu" workflow's draft release names them. -->
-        <SkuaPlayerVersion>2.0.3-skua.1</SkuaPlayerVersion>
-        <!-- The skua.5 release names its files without the Mugetsu-<version>- prefix (windows.zip, linux.tar.gz).
-             For a release made by the Build Mugetsu workflow, set this to Mugetsu-$(SkuaPlayerVersion)-. -->
-        <SkuaPlayerAssetPrefix></SkuaPlayerAssetPrefix>
+        <SkuaPlayerVersion>3.0.0-skua.1</SkuaPlayerVersion>
+        <!-- The 3.0.0 release holds the workflow's artifacts as GitHub zips them. For Windows that is the player itself;
+             for Linux it is a zip around the tar.gz (SkuaPlayerTar), which is unpacked in a second step. -->
         <SkuaPlayerOs Condition="'$(BonxieWindows)' == 'true'">windows</SkuaPlayerOs>
         <SkuaPlayerOs Condition="'$(BonxieWindows)' != 'true'">linux</SkuaPlayerOs>
-        <SkuaPlayerArchive Condition="'$(BonxieWindows)' == 'true'">$(SkuaPlayerAssetPrefix)windows.zip</SkuaPlayerArchive>
-        <SkuaPlayerArchive Condition="'$(BonxieWindows)' != 'true'">$(SkuaPlayerAssetPrefix)linux.tar.gz</SkuaPlayerArchive>
+        <SkuaPlayerArchive Condition="'$(BonxieWindows)' == 'true'">Mugetsu-$(SkuaPlayerVersion).zip</SkuaPlayerArchive>
+        <SkuaPlayerArchive Condition="'$(BonxieWindows)' != 'true'">release-linux.zip</SkuaPlayerArchive>
+        <SkuaPlayerTar>Mugetsu-$(SkuaPlayerVersion)-linux.tar.gz</SkuaPlayerTar>
         <SkuaPlayerExe Condition="'$(BonxieWindows)' == 'true'">Mugetsu.exe</SkuaPlayerExe>
         <SkuaPlayerExe Condition="'$(BonxieWindows)' != 'true'">Mugetsu</SkuaPlayerExe>
         <SkuaPlayerUrl>https://github.com/retr0gr4d3/skua-mugetsu/releases/download/v$(SkuaPlayerVersion)/$(SkuaPlayerArchive)</SkuaPlayerUrl>
@@ -104,8 +103,9 @@
 
         <!-- The x86-64-v2 build for CPUs without AVX2, copied to player-x86-64-v2\; Bonxie picks it at startup when
              the CPU lacks AVX2. Releases before it existed don't have it: the build then warns and ships only player\. -->
-        <SkuaPlayerAvxArchive Condition="'$(BonxieWindows)' == 'true'">$(SkuaPlayerAssetPrefix)windows-x86-64-v2.zip</SkuaPlayerAvxArchive>
-        <SkuaPlayerAvxArchive Condition="'$(BonxieWindows)' != 'true'">$(SkuaPlayerAssetPrefix)linux-x86-64-v2.tar.gz</SkuaPlayerAvxArchive>
+        <SkuaPlayerAvxArchive Condition="'$(BonxieWindows)' == 'true'">Mugetsu-$(SkuaPlayerVersion)-x86-64-v2.zip</SkuaPlayerAvxArchive>
+        <SkuaPlayerAvxArchive Condition="'$(BonxieWindows)' != 'true'">release-linux-x86-64-v2.zip</SkuaPlayerAvxArchive>
+        <SkuaPlayerAvxTar>Mugetsu-$(SkuaPlayerVersion)-linux-x86-64-v2.tar.gz</SkuaPlayerAvxTar>
         <SkuaPlayerAvxUrl>https://github.com/retr0gr4d3/skua-mugetsu/releases/download/v$(SkuaPlayerVersion)/$(SkuaPlayerAvxArchive)</SkuaPlayerAvxUrl>
         <SkuaPlayerAvxCache>$(SkuaPlayerCache)-x86-64-v2</SkuaPlayerAvxCache>
         <SkuaPlayerAvxDir>$(SkuaPlayerAvxCache)\Mugetsu</SkuaPlayerAvxDir>
@@ -113,25 +113,25 @@
         <!-- SHA-256 of each archive of release v$(SkuaPlayerVersion). The player is a third-party executable shipped
              inside Bonxie and release files can be replaced, so a download that doesn't match fails the build.
              When changing SkuaPlayerVersion, set these from the new release's asset digests. -->
-        <SkuaPlayerSha256 Condition="'$(BonxieWindows)' == 'true'">724c7f4b47cbac05ccddfef13807308f88bcbc177c01f6d63367ea9cabcdb02d</SkuaPlayerSha256>
-        <SkuaPlayerSha256 Condition="'$(BonxieWindows)' != 'true'">88247847f2a378feca9f040a5e80b8fbb0f445ed982d1457c68264417565032e</SkuaPlayerSha256>
-        <SkuaPlayerAvxSha256 Condition="'$(BonxieWindows)' == 'true'">3f94cdbc74ee766f839bd33ed9231745dfed6c9542e458b8fa794ed8e7c71624</SkuaPlayerAvxSha256>
-        <SkuaPlayerAvxSha256 Condition="'$(BonxieWindows)' != 'true'">202125646ac42f1174cb4b9e4830270f51a189d0647d982277db9d63fdab61f2</SkuaPlayerAvxSha256>
+        <SkuaPlayerSha256 Condition="'$(BonxieWindows)' == 'true'">cc6b9331ef720f4ea3cf1d4112d3a322d8c0c7946d23bbc41e62dd41356d6b30</SkuaPlayerSha256>
+        <SkuaPlayerSha256 Condition="'$(BonxieWindows)' != 'true'">3c8b1e5e8633018e40e8eec3bafbac9f9bc00527686889ec0cc7fb65c1cd5c79</SkuaPlayerSha256>
+        <SkuaPlayerAvxSha256 Condition="'$(BonxieWindows)' == 'true'">df1b9e518c5633c4b9778b8cfcfb0bf55f8c99c01cdcdf5ba472170434541077</SkuaPlayerAvxSha256>
+        <SkuaPlayerAvxSha256 Condition="'$(BonxieWindows)' != 'true'">4773ca1107841684d2df006635e3237be7bea2931e8eb58bea51bc9fe44873d5</SkuaPlayerAvxSha256>
     </PropertyGroup>
 
     <Target Name="DownloadSkuaPlayer" Condition="'$(SkuaPlayerLocal)' == '' And !Exists('$(SkuaPlayerDir)\$(SkuaPlayerExe)')">
         <DownloadFile SourceUrl="$(SkuaPlayerUrl)" DestinationFolder="$(SkuaPlayerCache)" />
         <VerifyFileHash File="$(SkuaPlayerCache)\$(SkuaPlayerArchive)" Algorithm="SHA256" Hash="$(SkuaPlayerSha256)" />
-        <Unzip Condition="'$(BonxieWindows)' == 'true'" SourceFiles="$(SkuaPlayerCache)\$(SkuaPlayerArchive)" DestinationFolder="$(SkuaPlayerCache)" />
+        <Unzip SourceFiles="$(SkuaPlayerCache)\$(SkuaPlayerArchive)" DestinationFolder="$(SkuaPlayerCache)" />
         <!-- A tar archive keeps the player's executable mark. -->
-        <Exec Condition="'$(BonxieWindows)' != 'true'" Command="tar -xzf &quot;$(SkuaPlayerArchive)&quot;" WorkingDirectory="$(SkuaPlayerCache)" />
+        <Exec Condition="'$(BonxieWindows)' != 'true'" Command="tar -xzf &quot;$(SkuaPlayerTar)&quot;" WorkingDirectory="$(SkuaPlayerCache)" />
     </Target>
 
     <Target Name="DownloadSkuaPlayerAvx" Condition="'$(SkuaPlayerLocal)' == '' And !Exists('$(SkuaPlayerAvxDir)\$(SkuaPlayerExe)')">
         <DownloadFile SourceUrl="$(SkuaPlayerAvxUrl)" DestinationFolder="$(SkuaPlayerAvxCache)" ContinueOnError="WarnAndContinue" />
         <VerifyFileHash Condition="Exists('$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)')" File="$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)" Algorithm="SHA256" Hash="$(SkuaPlayerAvxSha256)" />
-        <Unzip Condition="'$(BonxieWindows)' == 'true' And Exists('$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)')" SourceFiles="$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)" DestinationFolder="$(SkuaPlayerAvxCache)" />
-        <Exec Condition="'$(BonxieWindows)' != 'true' And Exists('$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)')" Command="tar -xzf &quot;$(SkuaPlayerAvxArchive)&quot;" WorkingDirectory="$(SkuaPlayerAvxCache)" />
+        <Unzip Condition="Exists('$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)')" SourceFiles="$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)" DestinationFolder="$(SkuaPlayerAvxCache)" />
+        <Exec Condition="'$(BonxieWindows)' != 'true' And Exists('$(SkuaPlayerAvxCache)\$(SkuaPlayerAvxArchive)')" Command="tar -xzf &quot;$(SkuaPlayerAvxTar)&quot;" WorkingDirectory="$(SkuaPlayerAvxCache)" />
     </Target>
 
     <Target Name="AddSkuaPlayer" BeforeTargets="AssignTargetPaths" DependsOnTargets="DownloadSkuaPlayer;DownloadSkuaPlayerAvx">

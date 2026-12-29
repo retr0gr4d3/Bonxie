@@ -103,7 +103,7 @@ public class BackgroundThemeViewModel : ObservableObject
     {
         try
         {
-            System.Diagnostics.Process.Start("explorer.exe", ClientFileSources.SkuaThemesDIR);
+            System.Diagnostics.Process.Start(OperatingSystem.IsWindows() ? "explorer.exe" : "xdg-open", ClientFileSources.SkuaThemesDIR)?.Dispose();
         }
         catch (Exception)
         {

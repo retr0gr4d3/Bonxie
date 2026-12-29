@@ -1116,6 +1116,7 @@ public partial class TabbedHostWindow
     private void InstancesTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (e.Source != InstancesTabControl || _ignoreSelectionChange) return;
+        UpdateWindowTitle();
 
         if (_isGridViewEnabled && InstancesTabControl.SelectedItem != null)
         {

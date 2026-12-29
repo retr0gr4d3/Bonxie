@@ -537,6 +537,7 @@ public partial class MainWindow : Window
         string? shownGameClass = null;
         string className = "None";
         DateTime shownClassRead = DateTime.MinValue;
+        int loggedOutSeconds = 0;
         try
         {
             while (await timer.WaitForNextTickAsync(token))
@@ -547,7 +548,21 @@ public partial class MainWindow : Window
                     IScriptInterface bot = Ioc.Default.GetRequiredService<IScriptInterface>();
                     IScriptPlayer player = Ioc.Default.GetRequiredService<IScriptPlayer>();
                     if (!player.LoggedIn)
+                    {
+                        // Not at once: between a dropped connection and its relogin the account is still this tab's.
+                        if (lastWrittenUsername.Length == 0 || bot.Servers.IsReloginInProgress || ++loggedOutSeconds < 10)
+                            continue;
+                        lock (_tabFilesLock)
+                        {
+                            if (_tabFilesClosed)
+                                return;
+                            TabClients.ReportLoggedOut(Environment.ProcessId);
+                        }
+                        lastWrittenUsername = "";
+                        ShowUsernameInTitle(null);
                         continue;
+                    }
+                    loggedOutSeconds = 0;
 
                     string username = player.Username;
                     if (string.IsNullOrWhiteSpace(username))
@@ -564,6 +579,7 @@ public partial class MainWindow : Window
                         }
                         lastWrittenUsername = username;
                     }
+                    ShowUsernameInTitle(username);
 
                     IScriptMap map = Ioc.Default.GetRequiredService<IScriptMap>();
 
@@ -656,6 +672,16 @@ public partial class MainWindow : Window
     }
 
 
+    // A client in a tab has no title of its own; the tab window shows the account.
+    private void ShowUsernameInTitle(string? username)
+    {
+        if (HotKeys.HostHwnd != IntPtr.Zero)
+            return;
+        string title = AppTitle.For(username, !_options.StreamerMode && AppTitle.ShowsUsername(Ioc.Default.GetRequiredService<ISettingsService>()));
+        if (title != _mainViewModel.Title)
+            Dispatcher.UIThread.Post(() => _mainViewModel.Title = title);
+    }
+
     // What the once-a-second status file needs. The pairs are the live value and the character's own one.
     private static readonly string[] StatusPaths =
     {
@@ -686,6 +712,7 @@ public partial class MainWindow : Window
         lock (_tabFilesLock)
         {
             _tabFilesClosed = true;
+            TabClients.Unregister(Environment.ProcessId);
             try
             {
                 string file = TabHostFiles.UsernameOf(Environment.ProcessId);
@@ -1137,7 +1164,7 @@ public partial class MainWindow : Window
             var options = Ioc.Default.GetRequiredService<IScriptOption>();
             switch (optionId)
             {
-                case 1: options.LagKiller = value; break;
+                // 1 was Lag Killer (removed).
                 case 2: options.HeadlessMode = value; break;
                 case 3: options.HidePlayers = value; break;
                 case 4: options.DisableFX = value; break;

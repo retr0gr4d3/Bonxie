@@ -74,9 +74,6 @@ public partial class ScriptOption : ObservableRecipient, IScriptOption, IOptionD
     private void ScriptStopped(ScriptOption recipient, ScriptStoppedMessage message)
     {
         recipient.AutoRelogin = false;
-        recipient.LagKiller = false;
-        recipient.LagKiller = true;
-        recipient.LagKiller = false;
         recipient.AggroAllMonsters = false;
         recipient.AggroMonsters = false;
         recipient.SkipCutscenes = false;
@@ -141,8 +138,8 @@ public partial class ScriptOption : ObservableRecipient, IScriptOption, IOptionD
     [CallBinding("magnetize", UseValue = false, Get = false, HasSetter = true)]
     private bool _magnetise;
 
-    [CallBinding("killLag", Get = false, HasSetter = true)]
-    private bool _lagKiller;
+    // Lag Killer was removed. Kept without any effect because existing scripts set it.
+    public bool LagKiller { get; set; }
 
     [ObjectBinding("stage.frameRate", Get = false, HasSetter = true)]
     private int _setFPS = 30;

@@ -65,7 +65,7 @@
                             CornerRadius="12"
                             Padding="8,2"
                             VerticalAlignment="Center">
-                        <TextBlock Text="{Binding SkuaProcesses.Count, StringFormat='Running: {0}'}"
+                        <TextBlock Text="{Binding RunningInstances.Count, StringFormat='Running: {0}'}"
                                    FontSize="11"
                                    FontWeight="Bold"
                                    Foreground="{DynamicResource SkuaTextBrush}" />
@@ -92,7 +92,7 @@
                 CornerRadius="8"
                 Padding="6">
             <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                <ItemsControl ItemsSource="{Binding SkuaProcesses}">
+                <ItemsControl ItemsSource="{Binding RunningInstances}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <uc:LauncherProcessRow StopCommand="{Binding DataContext.StopProcessCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" />

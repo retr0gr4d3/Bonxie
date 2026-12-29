@@ -67,6 +67,7 @@ public partial class TabbedHostWindow
                     {
                         try { File.Delete(TabHostFiles.UsernameOf(info.Process.Id)); } catch { }
                         try { File.Delete(TabHostFiles.LocationOf(info.Process.Id)); } catch { }
+                        TabClients.Unregister(info.Process.Id);
                         try { File.Delete(Path.Combine(Path.GetTempPath(), "BonxieTabs", $"{info.Process.Id}.remote.txt")); } catch { }
                     }
                 }
@@ -167,7 +168,7 @@ public partial class TabbedHostWindow
             }
         }
 
-        FileStream? accountReservation = null;
+        TabInfo info = new() { Username = accountUsername, LaunchCompletion = launchCompletion };
         if (!string.IsNullOrWhiteSpace(accountUsername))
         {
             if (FindExistingAccountTab(accountUsername) is not null || IsExternalAccountRunning(accountUsername))
@@ -176,20 +177,13 @@ public partial class TabbedHostWindow
                 return false;
             }
 
-            accountReservation = TryAcquireAccountReservation(accountUsername);
-            if (accountReservation is null)
+            if (!info.Reserve(accountUsername))
             {
                 launchCompletion?.Invoke(false);
                 return false;
             }
         }
 
-        TabInfo info = new()
-        {
-            Username = accountUsername,
-            LaunchCompletion = launchCompletion,
-            AccountReservation = accountReservation
-        };
         TabItem newTab = CreateTabItem(info, tabName);
 
         InstancesTabControl.Items.Add(newTab);
@@ -205,12 +199,21 @@ public partial class TabbedHostWindow
 
         _tabs[newTab] = info;
 
+        // A retry replaces the tab whose launch failed. After the new tab is in: a window closes with its last tab.
+        if (!string.IsNullOrWhiteSpace(accountUsername))
+        {
+            foreach (TabbedHostWindow window in s_windows.ToList())
+                foreach (TabItem failedTab in window._tabs.Where(entry => entry.Value.LaunchFailed
+                             && string.Equals(entry.Value.Username, accountUsername, StringComparison.OrdinalIgnoreCase)
+                             && GetProcessLoggedInUsername(entry.Value) is null).Select(entry => entry.Key).ToList())
+                    window.CloseTab(failedTab);
+        }
+
         EnqueueSpawn(() =>
         {
             if (_isClosing || !_tabs.ContainsKey(newTab))
             {
-                info.AccountReservation?.Dispose();
-                info.AccountReservation = null;
+                info.ReleaseReservation();
                 CompleteTabLaunch(info, false);
                 _isSpawning = false;
                 ProcessNextSpawn();
@@ -243,8 +246,7 @@ public partial class TabbedHostWindow
                 Dispatcher.UIThread.Post(() =>
                 {
                     CompleteTabLaunch(info, false);
-                    info.AccountReservation?.Dispose();
-                    info.AccountReservation = null;
+                    info.ReleaseReservation();
                     // The tab may have moved to another window since.
                     TabbedHostWindow owner = info.Owner ?? this;
                     if (!owner._isClosing)
@@ -262,8 +264,7 @@ public partial class TabbedHostWindow
             {
                 p.Dispose();
                 CompleteTabLaunch(info, false);
-                info.AccountReservation?.Dispose();
-                info.AccountReservation = null;
+                info.ReleaseReservation();
                 _isSpawning = false;
                 Trace.WriteLine($"Bonxie failed to start child process for tab '{tabName}': {ex}");
                 Dispatcher.UIThread.Post(() =>
@@ -278,8 +279,7 @@ public partial class TabbedHostWindow
             info.Process = p;
             info.Pid = p.Id;
 
-            // A client that never reports a logged-in identity must not hold the account
-            // reservation forever. Terminate the stalled child so a retry can acquire it.
+            // A client that never reports a logged-in identity must not hold the account reservation forever.
             if (!string.IsNullOrWhiteSpace(accountUsername))
             {
                 _ = Task.Run(async () =>
@@ -294,7 +294,16 @@ public partial class TabbedHostWindow
                             return;
 
                         CompleteTabLaunch(info, false);
-                        try { p.Kill(entireProcessTree: true); } catch { }
+                        info.ReleaseReservation();
+                        // The Army Queue waits for this process to end, so there it has to go.
+                        if (s_exitWhenEmpty)
+                        {
+                            try { p.Kill(entireProcessTree: true); } catch { }
+                            return;
+                        }
+                        // The tab stays: it shows why the login fails, or the login of a busy PC may still get through.
+                        // A retry replaces it.
+                        info.LaunchFailed = true;
                     });
                 });
             }

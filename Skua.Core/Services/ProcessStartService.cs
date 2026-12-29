@@ -56,54 +56,72 @@ public class ProcessStartService : IProcessService
             return;
         }
 
-        if (_settingsService.Get("UseLocalVSC", false))
-        {
-            Process.Start(_vscPath, _scriptsPath);
-            return;
-        }
-        try
-        {
-            VSCode(string.Empty);
-        }
-        catch
-        {
+        if (!TryOpenVSCWindows())
             _dialogService.ShowMessageBox("VSCode was not found. If you have VSCode, reinstall it and be sure to check it to install in you PATH folder.", "VSCode not found");
-        }
     }
 
     public void OpenVSC(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+
         if (OperatingSystem.IsLinux())
         {
             _ = System.Threading.Tasks.Task.Run(() => OpenVSCLinux(path));
             return;
         }
 
-        if (_settingsService.Get("UseLocalVSC", false))
-        {
-            Process.Start(_vscPath, new[] { _scriptsPath, path, "--reuse-window" });
+        if (TryOpenVSCWindows(path))
             return;
+
+        ProcessStartInfo notepad = new("notepad") { UseShellExecute = true };
+        notepad.ArgumentList.Add(path);
+        if (!TryStart(notepad))
+            _dialogService.ShowMessageBox($"Neither Visual Studio Code nor Notepad could be opened for:\r\n{path}", "Editor Not Found");
+    }
+
+    // The VSCode folder next to Bonxie first (when it is there: UseLocalVSC is on by default, the folder is not
+    // shipped), then the one installed on the PC.
+    private bool TryOpenVSCWindows(string? path = null)
+    {
+        if (_settingsService.Get("UseLocalVSC", false) && LocalVSCode() is { } local)
+        {
+            ProcessStartInfo psi = new(local) { UseShellExecute = false, CreateNoWindow = true };
+            psi.ArgumentList.Add(_scriptsPath);
+            if (path is not null)
+            {
+                psi.ArgumentList.Add(path);
+                psi.ArgumentList.Add("--reuse-window");
+            }
+            if (TryStart(psi))
+                return true;
         }
+
+        // Through the shell: "code" on the PATH is a .cmd file.
+        ProcessStartInfo installed = new("code") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
+        installed.ArgumentList.Add(_scriptsPath);
+        if (path is not null)
+            installed.ArgumentList.Add(path);
+        return TryStart(installed);
+    }
+
+    private string? LocalVSCode() => File.Exists(_vscPath + ".exe") ? _vscPath + ".exe" : null;
+
+    private bool TryStart(ProcessStartInfo info)
+    {
         try
         {
-            VSCode(path);
+            Start(info);
+            return true;
         }
-        catch
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
         {
-            Process.Start("notepad", path);
+            Trace.WriteLine($"Could not start '{info.FileName}': {ex.Message}");
+            return false;
         }
     }
 
-    private void VSCode(string path)
-    {
-        ProcessStartInfo psi = new("code", $"{_scriptsPath} {path}")
-        {
-            UseShellExecute = true,
-            CreateNoWindow = true
-        };
-
-        Process.Start(psi);
-    }
+    protected virtual void Start(ProcessStartInfo info) => Process.Start(info)?.Dispose();
 
     private void OpenVSCLinux()
     {

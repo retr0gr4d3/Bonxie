@@ -10,7 +10,7 @@ Bonxie has officially transitioned away from legacy WPF to a ground-up modern de
 
 * 🎨 **Modern Fluent Avalonia Shell:** Completely redesigned from scratch using **Avalonia 11**. Features a sleek, modern dark glassmorphism theme, crisp typography, responsive layout scaling, and smooth animations.
 * ⚡ **Unified Multi-Client Tabbed Host:** Native multi-client workspace (`TabbedHostWindow`) with dynamic scrollable tabs, instant 1-click tab creation, and seamless instance management without overlapping taskbar clutter. Drag a tab out to give it a window of its own, or onto another window's tabs to put it back, like browser tabs; the account keeps running throughout.
-* 🌐 **Global Army Controls:** Integrated top-bar Army Control hub (`Start All`, `Stop All`, `Load Script to All`, `Army Scheduler`, `Jump All to Map/Player`, and synchronized `Lag Killer / Headless / Hide Players` toggles).
+* 🌐 **Global Army Controls:** Integrated top-bar Army Control hub (`Start All`, `Stop All`, `Load Script to All`, `Army Scheduler`, `Jump All to Map/Player`, and synchronized `Headless / Hide Players` toggles).
 * ⊞ **Adaptive Multi-Instance Grid View:** View and monitor entire armies simultaneously in a clean, auto-fitting single-window grid layout.
 
 ---
